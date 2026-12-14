@@ -9,11 +9,18 @@ namespace orcsdr::lora_native {
 constexpr size_t kMaxPacketsPerCapture = 8;
 constexpr size_t kPacketTextBytes = 112;
 
+enum class LdroMode : uint8_t { auto_mode = 0, on = 1, off = 2 };
+
 struct Config {
   const uint8_t* authorized_psk = nullptr;
   size_t authorized_psk_bytes = 0;
   size_t candidate_samples = 0;
   bool trace = false;
+  LdroMode ldro_mode = LdroMode::auto_mode;
+  uint8_t preamble_length = 0;   // 0 = auto (accept 6..32+ symbols)
+  uint8_t sync_word = 0;         // 0 = accept any; >0 = filter to matching LoRa sync word (e.g. 0x2B)
+  int16_t dongle_ppm = 0;        // applied software tuner LO ppm (for exact ADC clock SFO compensation)
+  bool try_default_psk = true;   // also try Meshtastic default AQ== key after authorized_psk
 };
 
 struct Packet {
@@ -22,9 +29,19 @@ struct Packet {
   uint32_t packet_id = 0;
   int32_t latitude_e7 = INT32_MAX;
   int32_t longitude_e7 = INT32_MAX;
-  int16_t cfo_tenths_hz = 0;
+  int32_t cfo_tenths_hz = 0;
+  int16_t snr_tenths = INT16_MAX;
+  int16_t signal_tenths = INT16_MAX;
   uint16_t port = 0;
+  uint8_t hop_limit = 0;
+  uint8_t hop_start = 0;
+  uint8_t hops = UINT8_MAX;
+  uint8_t channel_hash = 0;
+  uint8_t coding_rate = 0;      // 1..4 (4/5..4/8)
+  uint8_t sync_word = 0;        // decoded sync word (e.g. 0x2B, 0x12, 0x34)
+  uint8_t battery_percent = UINT8_MAX;
   bool encrypted = false;
+  bool ldro = false;
   char short_name[8]{};
   char long_name[32]{};
   char text[kPacketTextBytes]{};
@@ -118,12 +135,14 @@ struct Stats {
   bool candidate_accepted = false;
   bool candidate_rejected = false;
   bool candidate_truncated = false;
-  int16_t raw_cfo_tenths_hz = 0;
-  int16_t cfo_tenths_hz = 0;
+  int32_t raw_cfo_tenths_hz = 0;
+  int32_t cfo_tenths_hz = 0;
   int16_t clock_skew_ppm = 0;
   bool truncated = false;
   bool ready = false;
 };
+
+bool auto_ldro_for(uint8_t spreading_factor, uint32_t bandwidth_hz);
 
 // Allocates fixed decoder scratch space once. Call before starting RTL streaming.
 bool initialize();

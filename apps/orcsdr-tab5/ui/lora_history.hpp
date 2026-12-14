@@ -11,6 +11,7 @@ struct Node {
   uint32_t name_utc = 0, position_utc = 0, last_ms = 0;
   int32_t latitude_e7 = INT32_MAX, longitude_e7 = INT32_MAX;
   int16_t signal_tenths = INT16_MAX, snr_tenths = INT16_MAX;
+  uint8_t hops = UINT8_MAX, battery_percent = UINT8_MAX;
   char short_name[8]{}, long_name[32]{};
 };
 // Newest 256 devices in memory; the append-only archive retains older history.

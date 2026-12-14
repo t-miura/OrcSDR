@@ -16,9 +16,11 @@ namespace orcsdr::lora_preamble {
 // is independent of gain, dongle and noise floor, and works well below the
 // level an energy trigger can see.
 
-// Allocates and builds the tables for the spreading factor (7..12, BW 250 kHz).
+// Allocates and builds the tables for the spreading factor (7..12), LoRa
+// bandwidth (7..500 kHz), and input sample rate (default 960 kS/s).
 // Idempotent; returns false when memory is unavailable.
-bool configure(uint8_t spreading_factor);
+bool configure(uint8_t spreading_factor, uint32_t bandwidth_hz = 250000,
+               uint32_t sample_rate_sps = 960000);
 bool ready();
 void reset();
 
@@ -39,6 +41,7 @@ struct Status {
   float last_ratio = 0;
   uint8_t run = 0;
   uint8_t spreading_factor = 0;
+  uint32_t bandwidth_hz = 250000;
 };
 Status status();
 

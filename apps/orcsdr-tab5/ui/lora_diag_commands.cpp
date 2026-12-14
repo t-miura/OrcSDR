@@ -149,6 +149,101 @@ bool handle_stats(const char* command, bool authenticated, const Hooks& hooks) {
 }
 
 bool handle_plan(const char* command, bool authenticated, const Hooks& hooks) {
+  if (strcmp(command, "RTL_LORA_PLAN INFO") == 0) {
+    const auto& sel = lora_channel::selection();
+    char psk_desc[24]{};
+    lora_channel::format_psk_summary(sel, psk_desc, sizeof(psk_desc));
+    const bool ldro_eff = sel.ldro_mode == 1 ? true
+                          : sel.ldro_mode == 2 ? false
+                          : lora_native::auto_ldro_for(sel.sf, sel.bandwidth_hz);
+    emit(hooks,
+         "RTL_LORA_PLAN_INFO region=%s mode=%s preset=%s sf=%u bw_hz=%lu cr=4/%u ldro=%u(eff=%u) "
+         "slot=%u/%u default_slot=%u override_hz=%lu offset_hz=%ld frequency_hz=%lu "
+         "preamble=%u sync=0x%02x ch=\"%s\" psk=\"%s\" ppm=%d",
+         lora_channel::region(sel.region_index).code,
+         sel.use_preset ? "preset" : "manual",
+         lora_channel::preset_info(sel.preset).enum_name,
+         static_cast<unsigned>(sel.sf),
+         static_cast<unsigned long>(sel.bandwidth_hz),
+         static_cast<unsigned>(sel.cr),
+         static_cast<unsigned>(sel.ldro_mode),
+         ldro_eff ? 1u : 0u,
+         static_cast<unsigned>(sel.slot),
+         static_cast<unsigned>(lora_channel::slot_count(sel.region_index)),
+         static_cast<unsigned>(lora_channel::default_slot(sel.region_index)),
+         static_cast<unsigned long>(sel.override_frequency_hz),
+         static_cast<long>(sel.frequency_offset_hz),
+         static_cast<unsigned long>(sel.frequency_hz),
+         static_cast<unsigned>(sel.preamble_length),
+         static_cast<unsigned>(sel.sync_word),
+         lora_channel::effective_channel_name(sel),
+         psk_desc,
+         static_cast<int>(sel.dongle_ppm));
+    return true;
+  }
+  static constexpr char kPresetPrefix[] = "RTL_LORA_PLAN PRESET ";
+  if (strncmp(command, kPresetPrefix, sizeof(kPresetPrefix) - 1) == 0) {
+    if (denied(hooks, authenticated, "RTL_LORA_PLAN")) return true;
+    char preset_text[24]{};
+    unsigned slot = 0;
+    const int fields = sscanf(command + sizeof(kPresetPrefix) - 1, "%23s %u", preset_text, &slot);
+    int preset_index = fields >= 1 ? lora_channel::find_preset(preset_text) : -1;
+    if (preset_index < 0 && fields >= 1) {
+      char* end = nullptr;
+      const unsigned long numeric = strtoul(preset_text, &end, 10);
+      if (end != preset_text && *end == '\0' && numeric >= 1 &&
+          numeric <= lora_channel::preset_count())
+        preset_index = static_cast<int>(numeric - 1);
+    }
+    ChannelSelection chosen{};
+    if (preset_index < 0 || slot > 0xFFFFu || hooks.select_preset == nullptr ||
+        !hooks.select_preset(static_cast<size_t>(preset_index), static_cast<uint16_t>(slot),
+                             &chosen)) {
+      emit(hooks, "RTL_LORA_PLAN_ERROR usage=RTL_LORA_PLAN PRESET <name|index> [slot]");
+      return true;
+    }
+    emit(hooks, "RTL_LORA_PLAN_OK region=%s preset=%s slot=%u frequency_hz=%u", chosen.region,
+         lora_channel::preset_info(static_cast<size_t>(preset_index)).display_name,
+         static_cast<unsigned>(chosen.slot), static_cast<unsigned>(chosen.frequency_hz));
+    return true;
+  }
+  static constexpr char kPpmPrefix[] = "RTL_LORA_PLAN PPM ";
+  if (strncmp(command, kPpmPrefix, sizeof(kPpmPrefix) - 1) == 0) {
+    if (denied(hooks, authenticated, "RTL_LORA_PLAN")) return true;
+    const char* arg = command + sizeof(kPpmPrefix) - 1;
+    const bool auto_cal = strcmp(arg, "AUTO") == 0;
+    int ppm_val = 0;
+    if (!auto_cal && (sscanf(arg, "%d", &ppm_val) != 1 || ppm_val < -200 || ppm_val > 200)) {
+      emit(hooks, "RTL_LORA_PLAN_ERROR usage=RTL_LORA_PLAN PPM <-200..200|AUTO>");
+      return true;
+    }
+    int16_t applied = 0;
+    if (hooks.set_ppm == nullptr ||
+        !hooks.set_ppm(static_cast<int16_t>(ppm_val), auto_cal, &applied)) {
+      emit(hooks, "RTL_LORA_PLAN_ERROR ppm_unavailable_or_no_cfo");
+      return true;
+    }
+    emit(hooks, "RTL_LORA_PLAN_OK ppm=%d", static_cast<int>(applied));
+    return true;
+  }
+  static constexpr char kManualPrefix[] = "RTL_LORA_PLAN MANUAL ";
+  if (strncmp(command, kManualPrefix, sizeof(kManualPrefix) - 1) == 0) {
+    if (denied(hooks, authenticated, "RTL_LORA_PLAN")) return true;
+    unsigned bw_code = 0, sf = 0, cr = 0;
+    unsigned long override_hz = 0;
+    const int fields = sscanf(command + sizeof(kManualPrefix) - 1, "%u %u %u %lu",
+                              &bw_code, &sf, &cr, &override_hz);
+    ChannelSelection chosen{};
+    if (fields < 3 || hooks.set_manual == nullptr ||
+        !hooks.set_manual(static_cast<uint16_t>(bw_code), static_cast<uint8_t>(sf),
+                          static_cast<uint8_t>(cr), static_cast<uint32_t>(override_hz), &chosen)) {
+      emit(hooks, "RTL_LORA_PLAN_ERROR usage=RTL_LORA_PLAN MANUAL <bw_code> <sf> <cr> [override_hz]");
+      return true;
+    }
+    emit(hooks, "RTL_LORA_PLAN_OK region=%s slot=%u frequency_hz=%u", chosen.region,
+         static_cast<unsigned>(chosen.slot), static_cast<unsigned>(chosen.frequency_hz));
+    return true;
+  }
   static constexpr char kPrefix[] = "RTL_LORA_PLAN SET ";
   if (strncmp(command, kPrefix, sizeof(kPrefix) - 1) != 0) return false;
   if (denied(hooks, authenticated, "RTL_LORA_PLAN")) return true;

@@ -68,6 +68,8 @@ bool Store::observe(const lora_log::Record& r) {
   if(node.packets<UINT32_MAX)++node.packets;
   if(r.signal_tenths!=INT16_MAX)node.signal_tenths=r.signal_tenths;
   if(r.snr_tenths!=INT16_MAX)node.snr_tenths=r.snr_tenths;
+  if(r.hops!=UINT8_MAX)node.hops=r.hops;
+  if(r.battery_percent<=100)node.battery_percent=r.battery_percent;
   // encrypted describes the RF frame, including successfully decrypted payloads.
   if(position(r)) {
     node.latitude_e7=r.latitude_e7;node.longitude_e7=r.longitude_e7;node.position_utc=r.received_utc;

@@ -115,12 +115,13 @@ void tick(uint32_t now_ms, const Hooks& hooks) {
       hooks.set_manual_gain == nullptr)
     return;
   const bool receiving = hooks.lora_receiving();
+  const bool capturing = hooks.capture_active != nullptr && hooks.capture_active();
   if (!receiving) {
     g.receiving_since_ms = 0;
   } else if (g.receiving_since_ms == 0) {
     g.receiving_since_ms = now_ms == 0 ? 1 : now_ms;
     // Streaming restarted while a manual step from before the stop may still be set.
-    if (g.owns_gain) release(hooks);
+    if (g.owns_gain && !capturing) release(hooks);
   }
   if (!g.config.enabled || g.user_override || !receiving) {
     if (g.phase != Phase::watching && !g.user_override) go_watching();
@@ -128,6 +129,7 @@ void tick(uint32_t now_ms, const Hooks& hooks) {
   }
   const float clip = hooks.clipping_percent();
   g.last_clip = clip;
+  if (capturing) return;  // never pause USB bulk transfers in the middle of an active LoRa capture
   if (g.phase == Phase::watching && now_ms - g.receiving_since_ms < g.config.arm_delay_ms) {
     g.clipping_since_ms = 0;  // still inside the start-up transient
     return;
@@ -160,7 +162,13 @@ void tick(uint32_t now_ms, const Hooks& hooks) {
   if (g.phase == Phase::reducing) {
     if (now_ms - g.last_step_ms < g.config.step_interval_ms) return;
     if (clip > g.config.release_clip_percent && g.index > 0) {
-      --g.index;
+      const int current_gain = g.ladder[g.index];
+      int next_index = g.index - 1;
+      while (next_index > 0 &&
+             current_gain - g.ladder[next_index] < g.config.min_reduction_step_tenth_db) {
+        --next_index;
+      }
+      g.index = next_index;
       ++g.reductions;
       g.last_step_ms = now_ms;
       hooks.set_manual_gain(g.ladder[g.index]);

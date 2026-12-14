@@ -62,12 +62,26 @@ struct Snapshot {
   uint32_t uptime_seconds = 0;
   uint32_t survey_progress = 0;
   uint8_t sf = 11;
+  uint8_t cr = 5;
   uint8_t region_index = 0;
   uint8_t region_count = 0;
+  uint8_t preset_index = 0;
+  uint8_t bw_option_index = 8;
+  uint8_t ldro_mode = 0;       // 0=Auto, 1=On, 2=Off
+  uint8_t preamble_length = 0; // 0=Auto, or 8, 12, 16, 32
+  uint8_t sync_word = 0;       // 0=Any, or 0x2B, 0x12, 0x34
+  bool use_preset = true;
+  bool ldro_effective = false;
   uint16_t channel_slot = 0;
   uint16_t channel_count = 0;
   uint16_t default_slot = 0;
   uint32_t bandwidth_hz = 250000;
+  uint32_t override_frequency_hz = 0;
+  int32_t frequency_offset_hz = 0;
+  int16_t dongle_ppm = 0;
+  int32_t last_cfo_tenths_hz = INT32_MAX;  // INT32_MAX = no packet decoded yet
+  int16_t last_snr_tenths = INT16_MAX;
+  int16_t last_signal_tenths = INT16_MAX;
   int32_t battery_percent = -1;
   float noise_dbfs = -90.0f;
   float trigger_dbfs = -75.0f;
@@ -85,6 +99,8 @@ struct Snapshot {
   bool key_loaded = false;
   char profile[24]{};
   char region[24]{};
+  char channel_name[16]{};
+  char psk_summary[24]{};
   char log_status[48]{};
   SurveyReading survey_results[kSurveyResultCapacity]{};
   Node nodes[kNodeCapacity]{};
@@ -119,6 +135,33 @@ enum class ActionKind : uint8_t {
   channel_previous,
   channel_next,
   channel_select,
+  channel_default,
+  region_default_preset,
+  preset_previous,
+  preset_next,
+  preset_select,
+  set_use_preset,
+  manual_bw_previous,
+  manual_bw_next,
+  manual_sf_previous,
+  manual_sf_next,
+  manual_cr_previous,
+  manual_cr_next,
+  manual_ldro_previous,
+  manual_ldro_next,
+  manual_preamble_previous,
+  manual_preamble_next,
+  manual_sync_word_previous,
+  manual_sync_word_next,
+  set_override_frequency,
+  adjust_frequency_offset,
+  clear_frequency_offset,
+  set_channel_name,
+  set_psk_text,
+  cycle_psk_quick,
+  adjust_dongle_ppm,
+  reset_dongle_ppm,
+  auto_calibrate_ppm,
   open_settings,
   exit_home,
 };
@@ -137,6 +180,7 @@ Action handle_touch(int32_t x, int32_t y);
 bool active();
 bool spectrum_active();
 void open_channel_picker();
+const char* pending_text();
 View view();
 void show_documentation_view(View view, const Snapshot& snapshot);
 void toggle_filter();

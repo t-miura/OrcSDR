@@ -28,6 +28,7 @@ struct Config {
   uint32_t probe_up_ms = 60000;        // clip-free time before trying one step up
   uint32_t ceiling_memory_ms = 600000; // a step that caused clipping is avoided this long
   int start_gain_tenth_db = 280;       // ladder step closest to this is the first manual gain
+  int min_reduction_step_tenth_db = 20; // minimum gain drop per reduction step (avoids tiny 0.1 dB clusters)
 };
 
 enum class Phase : uint8_t { off, watching, reducing, holding };
@@ -50,6 +51,7 @@ struct Hooks {
   bool (*set_manual_gain)(int gain_tenth_db) = nullptr;
   bool (*set_tuner_auto)() = nullptr;
   void (*write_line)(const char* text) = nullptr;
+  bool (*capture_active)() = nullptr;           // defer tuner writes while an IQ capture is recording
 };
 
 void configure(const Config& config);

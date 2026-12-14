@@ -18,7 +18,10 @@ struct Record {
   int32_t longitude_e7 = INT32_MAX;
   int16_t snr_tenths = INT16_MAX;
   int16_t signal_tenths = INT16_MAX;
+  int32_t cfo_tenths_hz = INT32_MAX;
   uint16_t port = 0;
+  uint8_t hops = UINT8_MAX;
+  uint8_t battery_percent = UINT8_MAX;
   uint32_t frequency_hz = 0;
   bool encrypted = false;
   bool from_host = false;  // authenticated host injection, not RF identity evidence

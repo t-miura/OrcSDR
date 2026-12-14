@@ -2,6 +2,7 @@
 #include "lora_dashboard.hpp"
 
 #include "dashboard_audio_control.hpp"
+#include "freq_keypad.hpp"
 #include "map_view.hpp"
 #include "map_preferences.hpp"
 #include "receiver_location.hpp"
@@ -9,6 +10,7 @@
 #include "setup_flow.hpp"
 #include "orc_badge.hpp"
 #include "lora_channel_control.hpp"
+#include "text_editor.hpp"
 #include "waterfall_style.hpp"
 
 #include <M5Unified.h>
@@ -48,6 +50,64 @@ Snapshot g_snapshot{};
 View g_view = View::overview;
 bool g_active = false;
 bool g_channels_open = false;
+uint8_t g_picker_tab = 0;  // 0 = PRESET, 1 = MANUAL
+bool g_freq_keypad_open = false;
+char g_freq_entry[24]{};
+enum class TextEditKind : uint8_t { none, channel_name, psk };
+TextEditKind g_text_edit = TextEditKind::none;
+char g_pending_text[72]{};
+
+struct Rect { int x, y, w, h; };
+bool hit(int32_t x, int32_t y, const Rect& r) {
+  return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+constexpr Rect kOverlay{120, 126, 1040, 502};
+constexpr Rect kTabPresetBtn{470, 136, 170, 40};
+constexpr Rect kTabManualBtn{656, 136, 170, 40};
+constexpr Rect kCloseBtn{1020, 136, 120, 40};
+
+// Preset tab controls
+constexpr Rect kRegPrevBtn{292, 200, 76, 56};
+constexpr Rect kRegNextBtn{772, 200, 76, 56};
+constexpr Rect kRegDefBtn{864, 200, 276, 56};
+constexpr Rect kPrePrevBtn{292, 274, 76, 56};
+constexpr Rect kPreNextBtn{772, 274, 76, 56};
+constexpr Rect kPreLongFastBtn{864, 274, 276, 56};
+constexpr Rect kSlotPrevBtn{292, 348, 76, 56};
+constexpr Rect kSlotNextBtn{772, 348, 76, 56};
+constexpr Rect kSlotDefBtn{864, 348, 276, 56};
+constexpr Rect kPpmM5Btn{292, 430, 66, 56};
+constexpr Rect kPpmM1Btn{366, 430, 66, 56};
+constexpr Rect kPpmP1Btn{634, 430, 66, 56};
+constexpr Rect kPpmP5Btn{708, 430, 66, 56};
+constexpr Rect kPpmAutoBtn{790, 430, 224, 56};
+constexpr Rect kPpmZeroBtn{1024, 430, 116, 56};
+
+// Manual tab controls (2-column x 5-row grid)
+constexpr Rect kManModePresetBtn{300, 198, 156, 54};
+constexpr Rect kManModeManualBtn{468, 198, 158, 54};
+constexpr Rect kManBwPrev{300, 266, 62, 54};
+constexpr Rect kManBwNext{564, 266, 62, 54};
+constexpr Rect kManSfPrev{300, 334, 62, 54};
+constexpr Rect kManSfNext{564, 334, 62, 54};
+constexpr Rect kManCrPrev{300, 402, 62, 54};
+constexpr Rect kManCrNext{564, 402, 62, 54};
+constexpr Rect kManLdroPrev{300, 470, 62, 54};
+constexpr Rect kManLdroNext{564, 470, 62, 54};
+
+constexpr Rect kManFreqEnter{806, 198, 212, 54};
+constexpr Rect kManFreqClear{1028, 198, 112, 54};
+constexpr Rect kManOffMinus{806, 266, 64, 54};
+constexpr Rect kManOffPlus{1004, 266, 64, 54};
+constexpr Rect kManOffZero{1076, 266, 64, 54};
+constexpr Rect kManPrePrev{806, 334, 62, 54};
+constexpr Rect kManPreNext{1078, 334, 62, 54};
+constexpr Rect kManSwPrev{806, 402, 62, 54};
+constexpr Rect kManSwNext{1078, 402, 62, 54};
+constexpr Rect kManChEdit{654, 470, 212, 54};
+constexpr Rect kManPskEdit{876, 470, 166, 54};
+constexpr Rect kManPskCycle{1050, 470, 90, 54};
 bool g_follow_node = false;
 uint32_t g_follow_node_id = 0;
 bool g_node_details = false;
@@ -209,6 +269,25 @@ void button(int x, int y, int w, int h, const char* title, uint16_t color = kCya
   text(title, x + w / 2, y + h / 2, selected ? color : TFT_WHITE, 2);
 }
 
+void button(const Rect& r, const char* title, uint16_t color = kCyan, bool selected = false) {
+  button(r.x, r.y, r.w, r.h, title, color, selected);
+}
+
+void format_bw_short(uint32_t bw_hz, char* out, size_t size) {
+  const int idx = lora_channel::find_bandwidth_option_hz(bw_hz);
+  if (idx >= 0) {
+    const auto& opt = lora_channel::bandwidth_option(static_cast<size_t>(idx));
+    const uint32_t diff = opt.bandwidth_hz > bw_hz ? opt.bandwidth_hz - bw_hz : bw_hz - opt.bandwidth_hz;
+    if (diff <= 500u) {
+      if (opt.bw_khz >= 100.0f) snprintf(out, size, "%.0fk", static_cast<double>(opt.bw_khz));
+      else if (fabsf(opt.bw_khz - 31.25f) < 0.05f) strlcpy(out, "31.25k", size);
+      else snprintf(out, size, "%.1fk", static_cast<double>(opt.bw_khz));
+      return;
+    }
+  }
+  snprintf(out, size, "%.1fk", bw_hz / 1000.0);
+}
+
 void draw_radio_icon(int cx, int cy, uint16_t color) {
   M5.Display.drawCircle(cx, cy - 8, 6, color);
   M5.Display.drawCircle(cx, cy - 8, 16, color);
@@ -359,13 +438,22 @@ void draw_style_chips() {
 void draw_plot_static() {
   card(24, 138, 1224, 430);
   text("PASSIVE LORA MONITOR", 60, 164, kGreen, 3, middle_left);
-  char value[64];
-  snprintf(value, sizeof(value), "CENTER %.3f MHz", g_snapshot.frequency_hz / 1000000.0);
+  char value[80];
+  char bw_text[16];
+  format_bw_short(g_snapshot.bandwidth_hz, bw_text, sizeof(bw_text));
+  snprintf(value, sizeof(value), "%.3f MHz", g_snapshot.frequency_hz / 1000000.0);
   text(value, 60, 198, kCyan, 2, middle_left);
-  snprintf(value, sizeof(value), "SF%u  BW %luk", g_snapshot.sf,
-           static_cast<unsigned long>(g_snapshot.bandwidth_hz / 1000u));
-  text(value, 520, 198, kGreen, 2, middle_left);
-  text("RX ONLY", 1020, 164, kGreen, 2, middle_left);
+  snprintf(value, sizeof(value), "%s %s  SF%u %s 4/%u",
+           g_snapshot.region[0] ? g_snapshot.region : "US",
+           g_snapshot.profile[0] ? g_snapshot.profile : "LongFast",
+           g_snapshot.sf, bw_text, g_snapshot.cr);
+  text(value, 240, 198, g_snapshot.use_preset ? kGreen : kYellow, 2, middle_left);
+  if (g_snapshot.dongle_ppm != 0) {
+    snprintf(value, sizeof(value), "PPM %+d", static_cast<int>(g_snapshot.dongle_ppm));
+    text(value, 1020, 164, kYellow, 2, middle_left);
+  } else {
+    text("RX ONLY", 1020, 164, kGreen, 2, middle_left);
+  }
   draw_style_chips();
   const uint32_t half_span = g_snapshot.span_hz / 2u;
   const uint32_t left_hz = g_snapshot.frequency_hz > half_span
@@ -555,10 +643,17 @@ void draw_large_event_row(const Event& event, int x, int y, int w) {
 }
 
 void draw_overview_dynamic() {
-  char value[48];
-  M5.Display.fillRect(850, 184, 370, 36, kPanel);
-  snprintf(value, sizeof(value), "SIGNAL %.1f dBFS", g_snapshot.relative_dbfs);
-  text(value, 1204, 202, kGreen, 2, middle_right);
+  char value[64];
+  M5.Display.fillRect(760, 194, 466, 28, kPanel);
+  if (g_snapshot.last_cfo_tenths_hz != INT32_MAX) {
+    const float cfo_khz = g_snapshot.last_cfo_tenths_hz / 10000.0f;
+    snprintf(value, sizeof(value), "CFO %+.1fk  SIG %.1f", static_cast<double>(cfo_khz),
+             static_cast<double>(g_snapshot.relative_dbfs));
+    text(value, 1216, 208, fabsf(cfo_khz) < 2.0f ? kGreen : kYellow, 2, middle_right);
+  } else {
+    snprintf(value, sizeof(value), "SIGNAL %.1f dBFS", g_snapshot.relative_dbfs);
+    text(value, 1216, 208, kGreen, 2, middle_right);
+  }
   M5.Display.fillRect(854, 286, 366, 229, kPanel);
   if (g_snapshot.survey_result_count) {
     text("SCAN RESULTS", 868, 300, kCyan, 2, middle_left);
@@ -817,11 +912,18 @@ void draw_health_dynamic() {
   draw_event_row(g_snapshot.events[1], 880, 382, 340);
   snprintf(value, sizeof(value), "RATE %.3f MSPS", g_snapshot.effective_sps / 1000000.0);
   text(value, 60, 548, kGreen, 1, middle_left);
-  snprintf(value, sizeof(value), "USB %lu  DROP %lu  CRC %lu",
+  snprintf(value, sizeof(value), "USB %lu  DROP %lu  CRC %lu  PPM %+d",
            static_cast<unsigned long>(g_snapshot.usb_overruns),
            static_cast<unsigned long>(g_snapshot.consumer_drops),
-           static_cast<unsigned long>(g_snapshot.crc_ok));
-  text(value, 420, 548, kCyan, 1, middle_left);
+           static_cast<unsigned long>(g_snapshot.crc_ok),
+           static_cast<int>(g_snapshot.dongle_ppm));
+  text(value, 330, 548, kCyan, 1, middle_left);
+  if (g_snapshot.last_cfo_tenths_hz != INT32_MAX && g_snapshot.frequency_hz > 0) {
+    const double cfo_hz = g_snapshot.last_cfo_tenths_hz / 10.0;
+    const double cfo_ppm = cfo_hz * 1.0e6 / static_cast<double>(g_snapshot.frequency_hz);
+    snprintf(value, sizeof(value), "LAST CFO %+.0fHz (%+.1fppm)", cfo_hz, cfo_ppm);
+    text(value, 820, 548, std::fabs(cfo_ppm) < 2.5 ? kGreen : kYellow, 1, middle_right);
+  }
 }
 
 void draw_dynamic() {
@@ -852,35 +954,237 @@ void draw_dynamic() {
 }
 
 void draw_channels_overlay() {
-  constexpr int x = 220, y = 170, w = 840, h = 360;
-  M5.Display.fillRoundRect(x, y, w, h, 14, kBg);
-  M5.Display.drawRoundRect(x, y, w, h, 14, kCyan);
-  text("MESHTASTIC LONGFAST", x + 28, y + 34, kCyan, 2, middle_left);
-  text("CLOSE", x + w - 70, y + 34, kYellow, 2);
+  M5.Display.fillRoundRect(kOverlay.x, kOverlay.y, kOverlay.w, kOverlay.h, 14, kBg);
+  M5.Display.drawRoundRect(kOverlay.x, kOverlay.y, kOverlay.w, kOverlay.h, 14, kCyan);
+  text("MESHTASTIC CONFIG", kOverlay.x + 26, kOverlay.y + 30, kCyan, 2, middle_left);
+  button(kTabPresetBtn, "PRESET", g_picker_tab == 0 ? kGreen : kCyan, g_picker_tab == 0);
+  button(kTabManualBtn, "MANUAL", g_picker_tab == 1 ? kYellow : kCyan, g_picker_tab == 1);
+  button(kCloseBtn, "CLOSE", kYellow);
+  M5.Display.drawFastHLine(kOverlay.x + 20, kOverlay.y + 58, kOverlay.w - 40, kGrid);
 
-  char value[64];
-  text("REGION", x + 100, y + 116, kMuted, 1);
-  text("<", x + 220, y + 116, kCyan, 4);
-  text(g_snapshot.region[0] ? g_snapshot.region : "US", x + w / 2, y + 116,
-       kGreen, 3);
-  text(">", x + w - 220, y + 116, kCyan, 4);
+  char value[120];
+  char sub[96];
+  char bw_text[16];
+  format_bw_short(g_snapshot.bandwidth_hz, bw_text, sizeof(bw_text));
+  const auto& reg = lora_channel::region(g_snapshot.region_index);
+  const char* eff_ch = g_snapshot.channel_name[0]
+                           ? g_snapshot.channel_name
+                           : (g_snapshot.use_preset
+                                  ? lora_channel::preset_info(g_snapshot.preset_index).display_name
+                                  : "Custom");
 
-  text("SLOT", x + 100, y + 220, kMuted, 1);
-  text("<", x + 220, y + 220, kCyan, 4);
-  snprintf(value, sizeof(value), "%u / %u", g_snapshot.channel_slot,
-           g_snapshot.channel_count);
-  text(value, x + w / 2, y + 220, TFT_WHITE, 3);
-  text(">", x + w - 220, y + 220, kCyan, 4);
+  if (g_picker_tab == 0) {
+    // Row 1: REGION
+    text("REGION", kOverlay.x + 28, 228, kCyan, 2, middle_left);
+    button(kRegPrevBtn, "<", kCyan);
+    text(reg.code, 570, 218, kGreen, 3);
+    if (reg.note && reg.note[0]) {
+      snprintf(sub, sizeof(sub), "%.1f-%.1f MHz  [%s]",
+               reg.start_hz / 1000000.0, reg.end_hz / 1000000.0, reg.note);
+    } else {
+      snprintf(sub, sizeof(sub), "%.1f - %.1f MHz",
+               reg.start_hz / 1000000.0, reg.end_hz / 1000000.0);
+    }
+    text(sub, 570, 246, kMuted, 1);
+    button(kRegNextBtn, ">", kCyan);
+    button(kRegDefBtn, "REGION DEFAULT", kCyan);
 
-  snprintf(value, sizeof(value), "%.3f MHz   DEFAULT SLOT %u",
-           g_snapshot.frequency_hz / 1000000.0, g_snapshot.default_slot);
-  text(value, x + w / 2, y + 300,
-       g_snapshot.channel_slot == g_snapshot.default_slot ? kGreen : kMuted, 2);
+    // Row 2: PRESET
+    text("PRESET", kOverlay.x + 28, 302, kCyan, 2, middle_left);
+    button(kPrePrevBtn, "<", kCyan);
+    if (g_snapshot.use_preset) {
+      const auto& pinfo = lora_channel::preset_info(g_snapshot.preset_index);
+      text(pinfo.display_name, 570, 292, TFT_WHITE, 3);
+    } else {
+      text("MANUAL MODE", 570, 292, kYellow, 3);
+    }
+    snprintf(sub, sizeof(sub), "SF%u  BW %s  CR 4/%u  LDRO %s",
+             g_snapshot.sf, bw_text, g_snapshot.cr, g_snapshot.ldro_effective ? "ON" : "OFF");
+    text(sub, 570, 320, g_snapshot.ldro_effective ? kYellow : kMuted, 1);
+    button(kPreNextBtn, ">", kCyan);
+    button(kPreLongFastBtn, "LONGFAST",
+           g_snapshot.use_preset && g_snapshot.preset_index == 0 ? kGreen : kCyan,
+           g_snapshot.use_preset && g_snapshot.preset_index == 0);
+
+    // Row 3: SLOT
+    text("SLOT", kOverlay.x + 28, 376, kCyan, 2, middle_left);
+    button(kSlotPrevBtn, "<", kCyan);
+    if (g_snapshot.override_frequency_hz != 0) {
+      snprintf(value, sizeof(value), "OVERRIDE");
+      text(value, 570, 366, kYellow, 3);
+      snprintf(sub, sizeof(sub), "%.3f MHz  (MANUAL OVERRIDE)",
+               g_snapshot.frequency_hz / 1000000.0);
+    } else if (g_snapshot.channel_count == 0) {
+      text("BAND MID", 570, 366, kYellow, 3);
+      snprintf(sub, sizeof(sub), "%.3f MHz  (BW > BAND SPAN)",
+               g_snapshot.frequency_hz / 1000000.0);
+    } else {
+      snprintf(value, sizeof(value), "%u / %u", g_snapshot.channel_slot,
+               g_snapshot.channel_count);
+      text(value, 570, 366, TFT_WHITE, 3);
+      uint8_t arib_ch[8]{};
+      const float bw_khz = g_snapshot.use_preset
+                               ? lora_channel::preset_info(g_snapshot.preset_index).bw_khz
+                               : lora_channel::bandwidth_option(g_snapshot.bw_option_index).bw_khz;
+      const size_t arib_n = lora_channel::jp_arib_unit_channels(
+          g_snapshot.region_index, g_snapshot.channel_slot, bw_khz, arib_ch, std::size(arib_ch));
+      if (arib_n > 0) {
+        char chs[32]{};
+        for (size_t i = 0; i < arib_n; ++i) {
+          char tmp[8];
+          snprintf(tmp, sizeof(tmp), "%s%u", i ? "," : "", static_cast<unsigned>(arib_ch[i]));
+          strlcat(chs, tmp, sizeof(chs));
+        }
+        snprintf(sub, sizeof(sub), "%.3f MHz   ARIB ch %s   DEF %u",
+                 g_snapshot.frequency_hz / 1000000.0, chs, g_snapshot.default_slot);
+      } else {
+        snprintf(sub, sizeof(sub), "%.3f MHz   DEFAULT SLOT %u",
+                 g_snapshot.frequency_hz / 1000000.0, g_snapshot.default_slot);
+      }
+    }
+    text(sub, 570, 394,
+         g_snapshot.override_frequency_hz == 0 && g_snapshot.channel_slot == g_snapshot.default_slot
+             ? kGreen : kMuted, 1);
+    button(kSlotNextBtn, ">", kCyan);
+    const bool at_default = g_snapshot.override_frequency_hz == 0 &&
+                            g_snapshot.channel_slot == g_snapshot.default_slot;
+    button(kSlotDefBtn, "DEFAULT SLOT", at_default ? kGreen : kCyan, at_default);
+
+    // Row 4: RTL PPM & AUTO CAL
+    M5.Display.drawFastHLine(kOverlay.x + 20, 418, kOverlay.w - 40, kGrid);
+    text("RTL PPM", kOverlay.x + 28, 458, kCyan, 2, middle_left);
+    button(kPpmM5Btn, "-5", kCyan);
+    button(kPpmM1Btn, "-1", kCyan);
+    snprintf(value, sizeof(value), "%+d ppm", static_cast<int>(g_snapshot.dongle_ppm));
+    text(value, 533, 458, g_snapshot.dongle_ppm == 0 ? TFT_WHITE : kGreen, 3);
+    button(kPpmP1Btn, "+1", kCyan);
+    button(kPpmP5Btn, "+5", kCyan);
+    const bool have_cfo = g_snapshot.last_cfo_tenths_hz != INT32_MAX && g_snapshot.frequency_hz > 0;
+    button(kPpmAutoBtn, "AUTO CAL", have_cfo ? kGreen : kMuted, have_cfo);
+    button(kPpmZeroBtn, "0 PPM", kCyan);
+
+    // Bottom Summary Card
+    card(144, 502, 996, 110, kGrid);
+    snprintf(value, sizeof(value), "TUNED %.3f MHz   |   CH: %s   |   PSK: %s",
+             g_snapshot.frequency_hz / 1000000.0, eff_ch,
+             g_snapshot.psk_summary[0] ? g_snapshot.psk_summary : "DEFAULT (AQ==)");
+    text(value, 642, 528, TFT_WHITE, 2);
+    if (have_cfo) {
+      const double cfo_hz = g_snapshot.last_cfo_tenths_hz / 10.0;
+      const double cfo_ppm = cfo_hz * 1.0e6 / static_cast<double>(g_snapshot.frequency_hz);
+      char snr_s[16] = "--", sig_s[16] = "--";
+      if (g_snapshot.last_snr_tenths != INT16_MAX)
+        snprintf(snr_s, sizeof(snr_s), "%+.1f dB", g_snapshot.last_snr_tenths / 10.0);
+      if (g_snapshot.last_signal_tenths != INT16_MAX)
+        snprintf(sig_s, sizeof(sig_s), "%.1f dBFS", g_snapshot.last_signal_tenths / 10.0);
+      snprintf(value, sizeof(value), "LAST PKT CFO: %+.0f Hz (%+.1f ppm)   |   SNR %s   |   RSSI %s",
+               cfo_hz, cfo_ppm, snr_s, sig_s);
+      text(value, 642, 560, std::fabs(cfo_ppm) < 2.5 ? kGreen : kYellow, 2);
+    } else {
+      text("LAST PKT CFO: WAITING FOR DECODED PACKET", 642, 560, kMuted, 2);
+    }
+    text("AUTO CAL calibrates non-TCXO dongles (FC0013/R820T) from measured packet CFO",
+         642, 592, kMuted, 1);
+  } else {
+    // MANUAL TAB: 2-column x 5-row full Meshtastic manual parameter panel
+    // Left column
+    text("MODE", 150, 225, kCyan, 2, middle_left);
+    button(kManModePresetBtn, "PRESET", g_snapshot.use_preset ? kGreen : kCyan, g_snapshot.use_preset);
+    button(kManModeManualBtn, "MANUAL", !g_snapshot.use_preset ? kYellow : kCyan, !g_snapshot.use_preset);
+
+    text("BANDWIDTH", 150, 293, kCyan, 2, middle_left);
+    button(kManBwPrev, "<", kCyan);
+    text(lora_channel::bandwidth_option(g_snapshot.bw_option_index).label, 463, 293, TFT_WHITE, 2);
+    button(kManBwNext, ">", kCyan);
+
+    text("SPREAD SF", 150, 361, kCyan, 2, middle_left);
+    button(kManSfPrev, "<", kCyan);
+    snprintf(value, sizeof(value), "SF%u", g_snapshot.sf);
+    text(value, 463, 361, TFT_WHITE, 3);
+    button(kManSfNext, ">", kCyan);
+
+    text("CODING CR", 150, 429, kCyan, 2, middle_left);
+    button(kManCrPrev, "<", kCyan);
+    snprintf(value, sizeof(value), "4/%u", g_snapshot.cr);
+    text(value, 463, 429, TFT_WHITE, 3);
+    button(kManCrNext, ">", kCyan);
+
+    text("LDRO", 150, 497, kCyan, 2, middle_left);
+    button(kManLdroPrev, "<", kCyan);
+    if (g_snapshot.ldro_mode == 0)
+      snprintf(value, sizeof(value), "AUTO (%s)", g_snapshot.ldro_effective ? "ON" : "OFF");
+    else if (g_snapshot.ldro_mode == 1)
+      strlcpy(value, "ON", sizeof(value));
+    else
+      strlcpy(value, "OFF", sizeof(value));
+    text(value, 463, 497, g_snapshot.ldro_effective ? kYellow : TFT_WHITE, 2);
+    button(kManLdroNext, ">", kCyan);
+
+    // Right column
+    text("FREQ OVR", 654, 215, kCyan, 2, middle_left);
+    if (g_snapshot.override_frequency_hz != 0)
+      snprintf(sub, sizeof(sub), "%.3f MHz", g_snapshot.override_frequency_hz / 1000000.0);
+    else
+      snprintf(sub, sizeof(sub), "SLOT %u/%u", g_snapshot.channel_slot, g_snapshot.channel_count);
+    text(sub, 654, 240, g_snapshot.override_frequency_hz != 0 ? kYellow : kMuted, 1, middle_left);
+    button(kManFreqEnter, "ENTER MHz", g_snapshot.override_frequency_hz != 0 ? kYellow : kCyan,
+           g_snapshot.override_frequency_hz != 0);
+    button(kManFreqClear, "CLR", kCyan);
+
+    text("OFFSET", 654, 293, kCyan, 2, middle_left);
+    button(kManOffMinus, "-1k", kCyan);
+    snprintf(value, sizeof(value), "%+.1fk", g_snapshot.frequency_offset_hz / 1000.0);
+    text(value, 937, 293, g_snapshot.frequency_offset_hz != 0 ? kYellow : TFT_WHITE, 2);
+    button(kManOffPlus, "+1k", kCyan);
+    button(kManOffZero, "0", kCyan);
+
+    text("PREAMBLE", 654, 361, kCyan, 2, middle_left);
+    button(kManPrePrev, "<", kCyan);
+    if (g_snapshot.preamble_length == 0) strlcpy(value, "AUTO (6-32)", sizeof(value));
+    else snprintf(value, sizeof(value), "%u SYMS", g_snapshot.preamble_length);
+    text(value, 973, 361, TFT_WHITE, 2);
+    button(kManPreNext, ">", kCyan);
+
+    text("SYNC WORD", 654, 429, kCyan, 2, middle_left);
+    button(kManSwPrev, "<", kCyan);
+    if (g_snapshot.sync_word == 0) strlcpy(value, "ANY", sizeof(value));
+    else if (g_snapshot.sync_word == 0x2B) strlcpy(value, "0x2B (MESH)", sizeof(value));
+    else if (g_snapshot.sync_word == 0x12) strlcpy(value, "0x12 (PRIV)", sizeof(value));
+    else if (g_snapshot.sync_word == 0x34) strlcpy(value, "0x34 (WAN)", sizeof(value));
+    else snprintf(value, sizeof(value), "0x%02X", g_snapshot.sync_word);
+    text(value, 973, 429, g_snapshot.sync_word != 0 ? kGreen : TFT_WHITE, 2);
+    button(kManSwNext, ">", kCyan);
+
+    button(kManChEdit, "CH NAME", g_snapshot.channel_name[0] ? kGreen : kCyan,
+           g_snapshot.channel_name[0] != '\0');
+    button(kManPskEdit, "EDIT PSK", kCyan);
+    button(kManPskCycle, "CYC", kCyan);
+
+    // Bottom Summary Card
+    card(144, 540, 996, 72, kGrid);
+    snprintf(value, sizeof(value), "TUNED %.3f MHz  |  %s  |  SF%u  BW %s  CR 4/%u  LDRO %s",
+             g_snapshot.frequency_hz / 1000000.0, reg.code,
+             g_snapshot.sf, bw_text, g_snapshot.cr, g_snapshot.ldro_effective ? "ON" : "OFF");
+    text(value, 642, 562, TFT_WHITE, 2);
+    snprintf(value, sizeof(value), "CH: %s   |   PSK: %s   |   PPM: %+d",
+             eff_ch, g_snapshot.psk_summary[0] ? g_snapshot.psk_summary : "DEFAULT (AQ==)",
+             static_cast<int>(g_snapshot.dongle_ppm));
+    text(value, 642, 592, kCyan, 2);
+  }
 }
 
 void draw_static() {
   M5.Display.fillScreen(kBg);
   draw_header();
+  if (g_freq_keypad_open) {
+    freq_keypad::draw(kHeaderH, kBg, "LORA OVERRIDE FREQUENCY",
+                      "24.000 - 1766.000 (0 = SLOT)", "MHz", g_freq_entry);
+    return;
+  }
+  if (g_text_edit != TextEditKind::none && text_editor::active()) {
+    text_editor::draw();
+    return;
+  }
   if (g_view == View::overview) draw_overview_static();
   else if (g_view == View::nodes) draw_nodes_static();
   else if (g_view == View::traffic) draw_traffic_static();
@@ -897,6 +1201,11 @@ void enter(const Snapshot& snapshot) {
   g_snapshot = snapshot;
   g_active = true;
   g_channels_open = false;
+  g_freq_keypad_open = false;
+  if (g_text_edit != TextEditKind::none) {
+    text_editor::close();
+    g_text_edit = TextEditKind::none;
+  }
   g_map_center_set = false;
   g_map_drag=false;g_follow_node=false;g_follow_node_id=0;
   const auto location=receiver_location::snapshot();
@@ -913,6 +1222,11 @@ void enter(const Snapshot& snapshot) {
 void leave() {
   g_map_drag=false;
   g_channels_open = false;
+  g_freq_keypad_open = false;
+  if (g_text_edit != TextEditKind::none) {
+    text_editor::close();
+    g_text_edit = TextEditKind::none;
+  }
   if (!g_active) return;
   M5.Display.clearScrollRect();
   g_active = false;
@@ -925,7 +1239,19 @@ void draw() {
 
 void update(const Snapshot& snapshot) {
   if (!g_active) return;
-  const bool content_changed = snapshot.revision != g_snapshot.revision;
+  if (g_freq_keypad_open || (g_text_edit != TextEditKind::none && text_editor::active())) {
+    g_snapshot = snapshot;
+    return;
+  }
+  const bool static_rf_changed =
+      snapshot.frequency_hz != g_snapshot.frequency_hz ||
+      snapshot.bandwidth_hz != g_snapshot.bandwidth_hz ||
+      snapshot.sf != g_snapshot.sf || snapshot.cr != g_snapshot.cr ||
+      snapshot.region_index != g_snapshot.region_index ||
+      snapshot.preset_index != g_snapshot.preset_index ||
+      snapshot.use_preset != g_snapshot.use_preset ||
+      snapshot.dongle_ppm != g_snapshot.dongle_ppm;
+  const bool content_changed = snapshot.revision != g_snapshot.revision || static_rf_changed;
   bool map_content_changed=snapshot.node_count!=g_snapshot.node_count||
       snapshot.selected_node!=g_snapshot.selected_node;
   for(size_t i=0;!map_content_changed&&i<std::min<size_t>(snapshot.node_count,kNodeCapacity);++i) {
@@ -944,15 +1270,17 @@ void update(const Snapshot& snapshot) {
   const uint32_t now = millis();
   const bool needs_age_refresh = g_view != View::traffic || g_traffic_details;
   const bool map_changed=g_view==View::map&&g_map_revision_seen!=maps::revision();
-  // Map contents have no age labels. RF counters and age ticks must not repaint
-  // a stationary basemap or clear its selected-node panel repeatedly.
   if(g_view==View::map&&!map_changed&&!map_content_changed)return;
   if (!map_changed&&!content_changed &&
       (!needs_age_refresh || now - g_last_dynamic_ms < kDynamicRefreshIntervalMs)) return;
   g_last_dynamic_ms = now;
   M5.Display.startWrite();
-  draw_dynamic();
-  if (g_channels_open && g_view == View::overview) draw_channels_overlay();
+  if (g_channels_open && g_view == View::overview) {
+    draw_channels_overlay();
+  } else {
+    if (static_rf_changed && g_view == View::overview) draw_overview_static();
+    draw_dynamic();
+  }
   M5.Display.endWrite();
 }
 
@@ -1034,17 +1362,131 @@ void draw_spectrum(const float* levels, size_t first_bin, size_t visible_bins, f
 
 Action handle_touch(int32_t x, int32_t y) {
   if (!g_active) return {};
+  if (g_freq_keypad_open) {
+    const auto res = freq_keypad::handle_touch(x, y, g_freq_entry, sizeof(g_freq_entry));
+    if (res == freq_keypad::Result::cancelled) {
+      g_freq_keypad_open = false;
+      draw_static();
+      return {};
+    }
+    if (res == freq_keypad::Result::submitted) {
+      char* end = nullptr;
+      const double mhz = std::strtod(g_freq_entry, &end);
+      if (end == g_freq_entry || *end != '\0' || (mhz != 0.0 && (mhz < 24.0 || mhz > 1766.0))) {
+        freq_keypad::show_title("RANGE 24.0 - 1766.0 MHz (0 = SLOT)", kYellow);
+        return {};
+      }
+      g_freq_keypad_open = false;
+      const uint32_t hz = mhz == 0.0 ? 0u : static_cast<uint32_t>(std::llround(mhz * 1000000.0));
+      draw_static();
+      return {ActionKind::set_override_frequency, hz};
+    }
+    return {};
+  }
+  if (g_text_edit != TextEditKind::none && text_editor::active()) {
+    const auto res = text_editor::handle_touch(x, y);
+    if (res == text_editor::Result::cancelled) {
+      text_editor::close();
+      g_text_edit = TextEditKind::none;
+      draw_static();
+      return {};
+    }
+    if (res == text_editor::Result::accepted) {
+      const TextEditKind kind = g_text_edit;
+      strlcpy(g_pending_text, text_editor::value(), sizeof(g_pending_text));
+      text_editor::close();
+      g_text_edit = TextEditKind::none;
+      draw_static();
+      return {kind == TextEditKind::channel_name ? ActionKind::set_channel_name
+                                                 : ActionKind::set_psk_text};
+    }
+    return {};
+  }
   if (g_channels_open && g_view == View::overview) {
-    if (hit(x, y, 940, 180, 110, 48)) {
+    if (hit(x, y, kCloseBtn)) {
       g_channels_open = false;
       draw_static();
       return {};
     }
-    if (hit(x, y, 380, 238, 120, 100)) return {ActionKind::region_previous};
-    if (hit(x, y, 780, 238, 120, 100)) return {ActionKind::region_next};
-    if (hit(x, y, 380, 342, 120, 100)) return {ActionKind::channel_previous};
-    if (hit(x, y, 780, 342, 120, 100)) return {ActionKind::channel_next};
-    if (hit(x, y, 220, 170, 840, 360)) return {};
+    if (hit(x, y, kTabPresetBtn)) {
+      if (g_picker_tab != 0) {
+        g_picker_tab = 0;
+        M5.Display.startWrite();
+        draw_channels_overlay();
+        M5.Display.endWrite();
+      }
+      return {};
+    }
+    if (hit(x, y, kTabManualBtn)) {
+      if (g_picker_tab != 1) {
+        g_picker_tab = 1;
+        M5.Display.startWrite();
+        draw_channels_overlay();
+        M5.Display.endWrite();
+      }
+      return {};
+    }
+    if (g_picker_tab == 0) {
+      if (hit(x, y, kRegPrevBtn)) return {ActionKind::region_previous};
+      if (hit(x, y, kRegNextBtn)) return {ActionKind::region_next};
+      if (hit(x, y, kRegDefBtn)) return {ActionKind::region_default_preset};
+      if (hit(x, y, kPrePrevBtn)) return {ActionKind::preset_previous};
+      if (hit(x, y, kPreNextBtn)) return {ActionKind::preset_next};
+      if (hit(x, y, kPreLongFastBtn)) return {ActionKind::preset_select, 0};
+      if (hit(x, y, kSlotPrevBtn)) return {ActionKind::channel_previous};
+      if (hit(x, y, kSlotNextBtn)) return {ActionKind::channel_next};
+      if (hit(x, y, kSlotDefBtn)) return {ActionKind::channel_default};
+      if (hit(x, y, kPpmM5Btn)) return {ActionKind::adjust_dongle_ppm, static_cast<uint32_t>(-5)};
+      if (hit(x, y, kPpmM1Btn)) return {ActionKind::adjust_dongle_ppm, static_cast<uint32_t>(-1)};
+      if (hit(x, y, kPpmP1Btn)) return {ActionKind::adjust_dongle_ppm, 1u};
+      if (hit(x, y, kPpmP5Btn)) return {ActionKind::adjust_dongle_ppm, 5u};
+      if (hit(x, y, kPpmAutoBtn)) return {ActionKind::auto_calibrate_ppm};
+      if (hit(x, y, kPpmZeroBtn)) return {ActionKind::reset_dongle_ppm};
+    } else {
+      if (hit(x, y, kManModePresetBtn)) return {ActionKind::set_use_preset, 1};
+      if (hit(x, y, kManModeManualBtn)) return {ActionKind::set_use_preset, 0};
+      if (hit(x, y, kManBwPrev)) return {ActionKind::manual_bw_previous};
+      if (hit(x, y, kManBwNext)) return {ActionKind::manual_bw_next};
+      if (hit(x, y, kManSfPrev)) return {ActionKind::manual_sf_previous};
+      if (hit(x, y, kManSfNext)) return {ActionKind::manual_sf_next};
+      if (hit(x, y, kManCrPrev)) return {ActionKind::manual_cr_previous};
+      if (hit(x, y, kManCrNext)) return {ActionKind::manual_cr_next};
+      if (hit(x, y, kManLdroPrev)) return {ActionKind::manual_ldro_previous};
+      if (hit(x, y, kManLdroNext)) return {ActionKind::manual_ldro_next};
+      if (hit(x, y, kManFreqEnter)) {
+        if (g_snapshot.override_frequency_hz != 0)
+          snprintf(g_freq_entry, sizeof(g_freq_entry), "%.3f",
+                   g_snapshot.override_frequency_hz / 1000000.0);
+        else
+          snprintf(g_freq_entry, sizeof(g_freq_entry), "%.3f",
+                   g_snapshot.frequency_hz / 1000000.0);
+        g_freq_keypad_open = true;
+        draw_static();
+        return {};
+      }
+      if (hit(x, y, kManFreqClear)) return {ActionKind::set_override_frequency, 0};
+      if (hit(x, y, kManOffMinus)) return {ActionKind::adjust_frequency_offset, static_cast<uint32_t>(-1000)};
+      if (hit(x, y, kManOffPlus)) return {ActionKind::adjust_frequency_offset, 1000u};
+      if (hit(x, y, kManOffZero)) return {ActionKind::clear_frequency_offset};
+      if (hit(x, y, kManPrePrev)) return {ActionKind::manual_preamble_previous};
+      if (hit(x, y, kManPreNext)) return {ActionKind::manual_preamble_next};
+      if (hit(x, y, kManSwPrev)) return {ActionKind::manual_sync_word_previous};
+      if (hit(x, y, kManSwNext)) return {ActionKind::manual_sync_word_next};
+      if (hit(x, y, kManChEdit)) {
+        g_text_edit = TextEditKind::channel_name;
+        text_editor::begin("CHANNEL NAME (EMPTY = PRESET)", g_snapshot.channel_name, 15, false, "APPLY");
+        text_editor::draw();
+        return {};
+      }
+      if (hit(x, y, kManPskEdit)) {
+        g_text_edit = TextEditKind::psk;
+        text_editor::begin("PSK (AQ==, NONE, B64, HEX)", "", 64, false, "APPLY");
+        text_editor::draw();
+        return {};
+      }
+      if (hit(x, y, kManPskCycle)) return {ActionKind::cycle_psk_quick};
+    }
+    if (hit(x, y, kOverlay)) return {};
     g_channels_open = false;
     draw_static();
     return {};
@@ -1123,8 +1565,8 @@ Action handle_touch(int32_t x, int32_t y) {
 
 bool active() { return g_active; }
 bool spectrum_active() {
-  return !g_channels_open && g_active &&
-         (g_view == View::overview || g_view == View::rf_health);
+  return !g_channels_open && !g_freq_keypad_open && g_text_edit == TextEditKind::none &&
+         g_active && (g_view == View::overview || g_view == View::rf_health);
 }
 View view() { return g_view; }
 
@@ -1132,8 +1574,11 @@ void open_channel_picker() {
   if (!g_active) return;
   g_view = View::overview;
   g_channels_open = true;
+  g_picker_tab = g_snapshot.use_preset ? 0 : 1;
   draw_static();
 }
+
+const char* pending_text() { return g_pending_text; }
 
 void show_documentation_view(View view_value, const Snapshot& snapshot) {
   g_view = view_value;

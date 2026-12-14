@@ -67,6 +67,10 @@ struct Hooks {
   void (*set_preamble_mode)(bool preamble) = nullptr;
   bool (*select_channel)(size_t region_index, uint16_t slot, ChannelSelection* out) = nullptr;
   size_t (*recent_packets)(RecentPacket* out, size_t capacity) = nullptr;
+  bool (*select_preset)(size_t preset_index, uint16_t slot, ChannelSelection* out) = nullptr;
+  bool (*set_ppm)(int16_t ppm, bool auto_cal, int16_t* out_ppm) = nullptr;
+  bool (*set_manual)(uint16_t bw_code, uint8_t sf, uint8_t cr, uint32_t override_hz,
+                     ChannelSelection* out) = nullptr;
 };
 
 constexpr size_t kMaxRecentPackets = 8;

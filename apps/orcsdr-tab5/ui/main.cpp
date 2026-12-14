@@ -2000,6 +2000,14 @@ constexpr uint32_t kCbAmFilterHz = 10000;
 constexpr uint32_t kCbSsbFilterHz = 3000;
 static std::atomic<uint8_t> lora_sf{11};
 static std::atomic<uint32_t> lora_bandwidth_hz{250000};
+static std::atomic<uint8_t> lora_cr{5};
+static std::atomic<uint8_t> lora_ldro_mode{0};
+static std::atomic<uint8_t> lora_preamble_length{0};
+static std::atomic<uint8_t> lora_sync_word{0};
+static std::atomic<int16_t> lora_dongle_ppm{0};
+static std::atomic<int32_t> lora_last_pkt_cfo_tenths_hz{INT32_MAX};
+static std::atomic<int16_t> lora_last_pkt_snr_tenths{INT16_MAX};
+static std::atomic<int16_t> lora_last_pkt_signal_tenths{INT16_MAX};
 static std::atomic<bool> lora_detector_enabled{true};
 static std::atomic<uint32_t> lora_rf_events{0};
 static std::atomic<float> lora_noise_dbfs{-90.0f};
@@ -2050,6 +2058,7 @@ struct LoraNativeDecodeWork {
   uint32_t capture_started_ms = 0;
   uint32_t queued_ms = 0;
   size_t trigger_offset_samples = 0;
+  uint32_t sample_rate_sps = kRtlSampleRateSps;
 };
 static QueueHandle_t lora_native_decode_queue = nullptr;
 static TaskHandle_t lora_native_decode_task_handle = nullptr;
@@ -2062,8 +2071,8 @@ static std::atomic<uint32_t> lora_native_last_millis{0};
 static std::atomic<uint32_t> lora_native_last_preambles{0};
 static std::atomic<uint32_t> lora_native_last_header_failures{0};
 static std::atomic<uint32_t> lora_native_last_crc_failures{0};
-static std::atomic<int16_t> lora_native_last_raw_cfo_tenths_hz{0};
-static std::atomic<int16_t> lora_native_last_cfo_tenths_hz{0};
+static std::atomic<int32_t> lora_native_last_raw_cfo_tenths_hz{0};
+static std::atomic<int32_t> lora_native_last_cfo_tenths_hz{0};
 static std::atomic<bool> lora_detector_relearn_requested{false};
 static std::atomic<uint32_t> lora_capture_sequence{0};
 static std::atomic<uint32_t> lora_capture_drops{0};
@@ -2074,6 +2083,8 @@ struct LoraNodePosition {
   int32_t longitude_e7 = INT32_MAX;
   int16_t signal_tenths = INT16_MAX;
   int16_t snr_tenths = INT16_MAX;
+  uint8_t hops = UINT8_MAX;
+  uint8_t battery_percent = UINT8_MAX;
   char name[32]{};
 };
 constexpr size_t kLoraNodePositionCount = 8;
@@ -2155,13 +2166,18 @@ constexpr size_t kIqRecSeconds = 4;
 constexpr size_t kIqRecMaxBytes = kRtlSampleRateSps * 2u * kIqRecSeconds;
 constexpr size_t kOrciqHeaderBytes = 36;
 constexpr size_t kP25IqRecMaxBytes = 1024u * 1024u - kOrciqHeaderBytes;
-constexpr size_t kLoraPreRollBytes = kRtlSampleRateSps / 2u;  // 250 ms CU8 IQ
-constexpr size_t kLoraQuietTailBytes = kRtlSampleRateSps / 2u;  // 250 ms CU8 IQ
+constexpr size_t kLoraPreRollBytes = kRtlSampleRateSps * 4u / 5u;  // 400 ms at 960 kS/s (longer when pre-decimated)
+constexpr size_t kLoraQuietTailBytes = kRtlSampleRateSps / 2u;  // 250 ms CU8 IQ at 960 kS/s
 // Preamble-triggered captures run at least this long (a weak payload shows no
 // strong chirp activity) and then end after this much input with no activity.
-constexpr size_t kLoraPreambleMinCaptureBytes = kRtlSampleRateSps * 2u * 2u;  // 2 s
+constexpr size_t kLoraPreambleMinCaptureBytes = kRtlSampleRateSps * 2u * 2u;  // 2 s at 960 kS/s
 constexpr uint32_t kLoraPreambleQuietSamples = kRtlSampleRateSps / 3u;        // 333 ms
 constexpr size_t kLoraCandidateAfterTriggerSamples = kRtlSampleRateSps * 3u / 4u;
+EXT_RAM_BSS_ATTR static uint8_t g_lora_decim_buf[16384];
+static uint32_t g_lora_decim_factor = 1;
+static uint32_t g_lora_decim_acc_i = 0;
+static uint32_t g_lora_decim_acc_q = 0;
+static uint32_t g_lora_decim_count = 0;
 constexpr float kLoraTriggerMarginDb = 9.0f;
 constexpr float kLoraTriggerHysteresisDb = 3.0f;
 constexpr float kLoraTriggerCeilingDbfs = -6.0f;
@@ -5683,7 +5699,7 @@ void load_lora_config() {
       if (sf >= 7 && sf <= 12) lora_sf.store(static_cast<uint8_t>(sf), std::memory_order_relaxed);
     } else if (strcmp(key, "bandwidth_hz") == 0) {
       const uint32_t bw = strtoul(value, nullptr, 10);
-      if (bw == 125000 || bw == 250000 || bw == 500000)
+      if (bw >= 7000 && bw <= 500000)
         lora_bandwidth_hz.store(bw, std::memory_order_relaxed);
     } else if (strcmp(key, "profile") == 0 && strlen(value) < sizeof(lora_profile_name)) {
       strlcpy(lora_profile_name, value, sizeof(lora_profile_name));
@@ -5709,15 +5725,24 @@ void load_lora_config() {
 void apply_lora_channel_selection() {
   const auto& selected = orcsdr::lora_channel::selection();
   lora_config_frequency_hz = selected.frequency_hz;
-  lora_sf.store(11, std::memory_order_relaxed);
-  lora_bandwidth_hz.store(orcsdr::lora_channel::kLongFastBandwidthHz,
-                          std::memory_order_relaxed);
-  strlcpy(lora_profile_name, "LONGFAST", sizeof(lora_profile_name));
+  lora_sf.store(selected.sf, std::memory_order_relaxed);
+  lora_bandwidth_hz.store(selected.bandwidth_hz, std::memory_order_relaxed);
+  lora_cr.store(selected.cr, std::memory_order_relaxed);
+  lora_ldro_mode.store(selected.ldro_mode, std::memory_order_relaxed);
+  lora_preamble_length.store(selected.preamble_length, std::memory_order_relaxed);
+  lora_sync_word.store(selected.sync_word, std::memory_order_relaxed);
+  lora_dongle_ppm.store(selected.dongle_ppm, std::memory_order_relaxed);
+  strlcpy(lora_profile_name,
+          selected.use_preset
+              ? orcsdr::lora_channel::preset_info(selected.preset).display_name
+              : "MANUAL",
+          sizeof(lora_profile_name));
   strlcpy(lora_region_name, orcsdr::lora_channel::region(selected.region_index).code,
           sizeof(lora_region_name));
+  (void)orcsdr::lora_preamble::configure(selected.sf, selected.bandwidth_hz, kRtlSampleRateSps);
 }
 
-// The Meshtastic channel the user selected (region + slot), not the US default.
+// The Meshtastic channel the user selected (region + preset/manual + slot), not the US default.
 // Every path that enters the LoRa band must tune this, or an EU/other region
 // is left labelled correctly while the receiver sits on 906.875 MHz.
 uint32_t lora_channel_frequency_hz() {
@@ -5726,12 +5751,31 @@ uint32_t lora_channel_frequency_hz() {
   return lora_config_frequency_hz;
 }
 
-void select_lora_channel(size_t region_index, uint16_t slot) {
-  if (!orcsdr::lora_channel::choose(region_index, slot, preferences)) return;
+void apply_lora_dongle_ppm(int16_t ppm) {
+  if (rtl_remote_active()) {
+    (void)orcsdr::rtl_tcp_source::set_ppm(ppm);
+    return;
+  }
+  if (g_rtl != nullptr && rtl_has_device_capability(ESP_RTL_SDR_CAP_FREQ_CORRECTION)) {
+    const esp_err_t res = esp_rtl_sdr_set_freq_correction(g_rtl, ppm);
+    Serial.printf("RTL_LORA_PPM_SET ppm=%d result=%s\n", static_cast<int>(ppm),
+                  esp_rtl_sdr_err_to_name(res));
+  }
+}
+
+void apply_and_retune_lora(bool apply_ppm = false) {
   apply_lora_channel_selection();
   const auto& selected = orcsdr::lora_channel::selection();
-  Serial.printf("RTL_LORA_PLAN_SAVE region=%s slot=%u frequency_hz=%u persisted=%s\n",
-                lora_region_name, selected.slot, selected.frequency_hz,
+  if (apply_ppm) apply_lora_dongle_ppm(selected.dongle_ppm);
+  Serial.printf("RTL_LORA_PLAN_SAVE region=%s mode=%s preset=%s sf=%u bw=%lu cr=4/%u "
+                "slot=%u frequency_hz=%lu ppm=%d persisted=%s\n",
+                lora_region_name, selected.use_preset ? "preset" : "manual",
+                lora_profile_name, static_cast<unsigned>(selected.sf),
+                static_cast<unsigned long>(selected.bandwidth_hz),
+                static_cast<unsigned>(selected.cr),
+                static_cast<unsigned>(selected.slot),
+                static_cast<unsigned long>(selected.frequency_hz),
+                static_cast<int>(selected.dongle_ppm),
                 selected.persisted ? "true" : "false");
   if (rtl_capture_state.load(std::memory_order_acquire) == RtlCaptureState::running &&
       rtl_ui_band == RtlBand::lora) {
@@ -5740,6 +5784,11 @@ void select_lora_channel(size_t region_index, uint16_t slot) {
   } else {
     queue_local_rtl_listen(RtlBand::lora, selected.frequency_hz);
   }
+}
+
+void select_lora_channel(size_t region_index, uint16_t slot) {
+  if (!orcsdr::lora_channel::choose(region_index, slot, preferences)) return;
+  apply_and_retune_lora(false);
 }
 
 void refresh_adsb_atc_preset() {
@@ -6316,15 +6365,29 @@ bool lora_iq_ensure_buffers() {
     g_lora_pre_roll_fill = 0;
   }
   // Best effort: without the preamble detector the energy trigger still works.
-  (void)orcsdr::lora_preamble::configure(lora_sf.load(std::memory_order_relaxed));
+  (void)orcsdr::lora_preamble::configure(lora_sf.load(std::memory_order_relaxed),
+                                         lora_bandwidth_hz.load(std::memory_order_relaxed),
+                                         kRtlSampleRateSps);
   const bool ready = g_iq_rec_buf != nullptr && g_lora_decode_buf != nullptr && g_lora_pre_roll_buf != nullptr;
   if (ready) g_lora_iq_releasing.store(false, std::memory_order_seq_cst);   // the DSP task may use them again
   return ready;
 }
 
+uint32_t lora_capture_decimation(uint32_t bandwidth_hz) {
+  if (bandwidth_hz >= 250000) return 1;
+  if (bandwidth_hz >= 100000) return 3;   // 320 kS/s (12 s buffer, in-place for BW 125 kHz)
+  if (bandwidth_hz >= 50000) return 6;    // 160 kS/s (24 s buffer, in-place for BW 62.5 kHz)
+  if (bandwidth_hz >= 25000) return 10;   // 96 kS/s  (40 s buffer, in-place for BW 31.25-41.7 kHz)
+  return 16;                              // 60 kS/s  (64 s buffer, in-place for BW 7.8-20.8 kHz)
+}
+
 void lora_iq_reset_detector() {
   g_lora_pre_roll_write = 0;
   g_lora_pre_roll_fill = 0;
+  g_lora_decim_acc_i = 0;
+  g_lora_decim_acc_q = 0;
+  g_lora_decim_count = 0;
+  g_lora_decim_factor = lora_capture_decimation(lora_bandwidth_hz.load(std::memory_order_relaxed));
   g_lora_noise_floor_dbfs = -90.0f;
   g_lora_noise_samples = 0;
   g_lora_trigger_armed = false;
@@ -6372,40 +6435,69 @@ const char* iq_capture_kind_name(IqCaptureKind kind) {
 }
 
 // Longest single LoRa frame this receiver can be asked to decode (a 255-byte
-// Meshtastic packet at coding rate 4/5, explicit header, CRC on) plus pre-roll
-// and tail. An energy-triggered capture that runs longer than this is not one
-// packet: it is interference holding the trigger open, and decoding it only
-// blocks the real packet behind it. Computed from the configured SF and BW.
-size_t lora_frame_capture_bytes(uint8_t sf, uint32_t bandwidth_hz) {
-  if (sf < 7 || sf > 12 || bandwidth_hz == 0) return kIqRecMaxBytes;
+// Meshtastic packet up to coding rate 4/8, explicit header, CRC on) plus pre-roll
+// and tail. Computed from the configured SF, BW, and capture sample rate.
+size_t lora_frame_capture_bytes(uint8_t sf, uint32_t bandwidth_hz,
+                                uint32_t sample_rate_sps = kRtlSampleRateSps) {
+  if (sf < 7 || sf > 12 || bandwidth_hz == 0 || sample_rate_sps == 0) return kIqRecMaxBytes;
   const float symbol_s = static_cast<float>(1u << sf) / static_cast<float>(bandwidth_hz);
-  const bool low_data_rate = symbol_s > 0.016f;
+  const bool low_data_rate = orcsdr::lora_native::auto_ldro_for(sf, bandwidth_hz);
   const int de = low_data_rate ? 1 : 0;
   const int payload_bits = 8 * 255 - 4 * sf + 28 + 16;
   const int groups = (payload_bits + 4 * (sf - 2 * de) - 1) / (4 * (sf - 2 * de));
-  const float symbols = 20.25f + 8.0f + static_cast<float>(groups * 5);
-  const float seconds = symbols * symbol_s + 0.6f;
-  const size_t bytes = static_cast<size_t>(seconds * static_cast<float>(kRtlSampleRateSps)) * 2u;
-  return std::clamp<size_t>(bytes, kRtlSampleRateSps * 2u, kIqRecMaxBytes);
+  const float symbols = 20.25f + 8.0f + static_cast<float>(groups * 8);
+  const float seconds = symbols * symbol_s + 0.8f;
+  const size_t bytes = static_cast<size_t>(seconds * static_cast<float>(sample_rate_sps)) * 2u;
+  const size_t min_bytes = static_cast<size_t>(sample_rate_sps) * 2u;
+  return std::clamp<size_t>(bytes, min_bytes, kIqRecMaxBytes);
+}
+
+size_t lora_preamble_min_capture_bytes(uint8_t sf, uint32_t bandwidth_hz, uint32_t sample_rate_sps) {
+  if (sf < 7 || sf > 12 || bandwidth_hz == 0 || sample_rate_sps == 0) return kLoraPreambleMinCaptureBytes;
+  const float symbol_s = static_cast<float>(1u << sf) / static_cast<float>(bandwidth_hz);
+  const float seconds = std::clamp(std::max(1.8f, symbol_s * 48.0f), 1.0f, 8.0f);
+  const size_t bytes = static_cast<size_t>(seconds * static_cast<float>(sample_rate_sps)) * 2u;
+  return std::min(bytes, kIqRecMaxBytes);
+}
+
+uint32_t lora_preamble_quiet_samples(uint8_t sf, uint32_t bandwidth_hz) {
+  if (sf < 7 || sf > 12 || bandwidth_hz == 0) return kLoraPreambleQuietSamples;
+  const float symbol_s = static_cast<float>(1u << sf) / static_cast<float>(bandwidth_hz);
+  const float quiet_s = std::clamp(std::max(0.333f, symbol_s * 20.0f), 0.333f, 2.5f);
+  return static_cast<uint32_t>(quiet_s * static_cast<float>(kRtlSampleRateSps));
+}
+
+size_t lora_candidate_after_trigger_samples(uint8_t sf, uint32_t bandwidth_hz,
+                                            uint32_t sample_rate_sps) {
+  if (sf < 7 || sf > 12 || bandwidth_hz == 0 || sample_rate_sps == 0)
+    return kLoraCandidateAfterTriggerSamples;
+  const float symbol_s = static_cast<float>(1u << sf) / static_cast<float>(bandwidth_hz);
+  const float seconds = std::clamp(std::max(0.75f, symbol_s * 56.0f), 0.75f, 4.0f);
+  return static_cast<size_t>(seconds * static_cast<float>(sample_rate_sps));
 }
 
 size_t iq_capture_max_bytes(IqCaptureKind kind) {
   if (kind == IqCaptureKind::diagnostic) return g_iq_rec_sample_rate_sps * 2u;
   if (kind == IqCaptureKind::lora && g_iq_rec_auto_triggered.load(std::memory_order_relaxed))
-    return lora_frame_capture_bytes(g_iq_rec_sf, g_iq_rec_bandwidth_hz);
+    return lora_frame_capture_bytes(g_iq_rec_sf, g_iq_rec_bandwidth_hz, g_iq_rec_sample_rate_sps);
   return kind == IqCaptureKind::p25 ? kP25IqRecMaxBytes : kIqRecMaxBytes;
 }
 
 void iq_rec_begin(IqCaptureKind kind, bool automatic, size_t initial_bytes) {
   g_iq_rec_kind.store(kind, std::memory_order_release);
-  g_iq_rec_sample_rate_sps = kind == IqCaptureKind::diagnostic
-                                 ? rtl_active_sample_rate_sps.load(std::memory_order_acquire)
-                                 : kRtlSampleRateSps;
-  g_iq_rec_frequency_hz = rtl_ui_frequency_hz;
   g_iq_rec_sf = kind == IqCaptureKind::lora ? lora_sf.load(std::memory_order_relaxed) : 0;
   g_iq_rec_bandwidth_hz = kind == IqCaptureKind::lora
                               ? lora_bandwidth_hz.load(std::memory_order_relaxed)
                               : rtl_filter_bandwidth_hz.load(std::memory_order_relaxed);
+  if (kind == IqCaptureKind::diagnostic) {
+    g_iq_rec_sample_rate_sps = rtl_active_sample_rate_sps.load(std::memory_order_acquire);
+  } else if (kind == IqCaptureKind::lora) {
+    const uint32_t d = lora_capture_decimation(g_iq_rec_bandwidth_hz);
+    g_iq_rec_sample_rate_sps = kRtlSampleRateSps / d;
+  } else {
+    g_iq_rec_sample_rate_sps = kRtlSampleRateSps;
+  }
+  g_iq_rec_frequency_hz = rtl_ui_frequency_hz;
   g_iq_rec_last_path[0] = '\0';
   g_iq_rec_ready.store(false, std::memory_order_release);
   g_iq_rec_auto_triggered.store(automatic, std::memory_order_release);
@@ -6531,7 +6623,7 @@ bool queue_lora_auto_decode() {
   const LoraNativeDecodeWork work{decode_iq, bytes, g_iq_rec_sf,
                                   g_iq_rec_bandwidth_hz, g_iq_rec_frequency_hz, true,
                                   g_iq_rec_sequence, g_iq_rec_started_ms, millis(),
-                                  g_iq_rec_trigger_offset_samples};
+                                  g_iq_rec_trigger_offset_samples, g_iq_rec_sample_rate_sps};
   g_iq_rec_ready.store(false, std::memory_order_release);
   g_iq_rec_auto_triggered.store(false, std::memory_order_release);
   g_iq_rec_write.store(0, std::memory_order_release);
@@ -6593,7 +6685,7 @@ void iq_rec_finish() {
   }
   const LoraNativeDecodeWork work{g_iq_rec_buf, written, g_iq_rec_sf,
                                   g_iq_rec_bandwidth_hz, g_iq_rec_frequency_hz, false,
-                                  0, g_iq_rec_started_ms, millis(), 0};
+                                  0, g_iq_rec_started_ms, millis(), 0, g_iq_rec_sample_rate_sps};
   if (xQueueSend(lora_native_decode_queue, &work, 0) != pdTRUE) {
     lora_native_decode_busy.store(false, std::memory_order_release);
     drop_manual();
@@ -6640,24 +6732,45 @@ void lora_native_decode_task(void*) {
     if (xQueueReceive(lora_native_decode_queue, &work, portMAX_DELAY) != pdTRUE) continue;
     *stats_storage = orcsdr::lora_native::Stats{};
     auto& stats = *stats_storage;
-    const size_t candidate_samples = work.automatic
-                                         ? min(work.bytes / 2,
-                                               work.trigger_offset_samples +
-                                                   kLoraCandidateAfterTriggerSamples)
-                                         : 0;
+    const size_t candidate_samples =
+        work.automatic
+            ? min(work.bytes / 2,
+                  work.trigger_offset_samples +
+                      lora_candidate_after_trigger_samples(work.sf, work.bandwidth_hz,
+                                                           work.sample_rate_sps))
+            : 0;
+    uint8_t active_psk[32]{};
+    size_t active_psk_bytes = 0;
+    bool try_default_psk = true;
+    const auto sel_snap = orcsdr::lora_channel::selection();
+    orcsdr::lora_channel::resolve_psk(sel_snap, active_psk, &active_psk_bytes, &try_default_psk);
+    if (sel_snap.psk_mode == orcsdr::lora_channel::PskMode::default_aq &&
+        lora_authorized_key_loaded &&
+        (lora_authorized_key_bytes == 16 || lora_authorized_key_bytes == 32)) {
+      memcpy(active_psk, lora_authorized_key, lora_authorized_key_bytes);
+      active_psk_bytes = lora_authorized_key_bytes;
+      try_default_psk = true;
+    }
     const orcsdr::lora_native::Config config{
-        lora_authorized_key, lora_authorized_key_bytes, candidate_samples,
-        !work.automatic && work.sequence != 0};
+        active_psk_bytes != 0 ? active_psk : nullptr,
+        active_psk_bytes,
+        candidate_samples,
+        !work.automatic && work.sequence != 0,
+        static_cast<orcsdr::lora_native::LdroMode>(lora_ldro_mode.load(std::memory_order_relaxed)),
+        lora_preamble_length.load(std::memory_order_relaxed),
+        lora_sync_word.load(std::memory_order_relaxed),
+        lora_dongle_ppm.load(std::memory_order_relaxed),
+        try_default_psk};
     const uint32_t queue_millis = millis() - work.queued_ms;
     if (!work.automatic && work.sequence != 0) log_lora_memory("replay_before");
     size_t count = 0;
     if (work.automatic) {
       count = orcsdr::lora_native::decode_capture_in_place(
-          work.iq, work.bytes, kRtlSampleRateSps, work.sf, work.bandwidth_hz,
+          work.iq, work.bytes, work.sample_rate_sps, work.sf, work.bandwidth_hz,
           work.frequency_hz, config, decoded, orcsdr::lora_native::kMaxPacketsPerCapture, &stats);
     } else {
       count = orcsdr::lora_native::decode_capture(
-          work.iq, work.bytes, kRtlSampleRateSps, work.sf, work.bandwidth_hz,
+          work.iq, work.bytes, work.sample_rate_sps, work.sf, work.bandwidth_hz,
           work.frequency_hz, config, decoded, orcsdr::lora_native::kMaxPacketsPerCapture, &stats);
     }
     if (!work.automatic && work.sequence != 0) log_lora_memory("replay_after");
@@ -6688,20 +6801,34 @@ void lora_native_decode_task(void*) {
       packet.received_ms = millis();
       packet.latitude_e7 = decoded[i].latitude_e7;
       packet.longitude_e7 = decoded[i].longitude_e7;
+      packet.snr_tenths = decoded[i].snr_tenths;
+      packet.signal_tenths = decoded[i].signal_tenths;
+      packet.cfo_tenths_hz = decoded[i].cfo_tenths_hz;
+      packet.hops = decoded[i].hops;
+      packet.battery_percent = decoded[i].battery_percent;
       packet.port = decoded[i].port;
       packet.encrypted = decoded[i].encrypted;
       strlcpy(packet.short_name, decoded[i].short_name, sizeof(packet.short_name));
       strlcpy(packet.long_name, decoded[i].long_name, sizeof(packet.long_name));
+      lora_last_pkt_cfo_tenths_hz.store(decoded[i].cfo_tenths_hz, std::memory_order_release);
+      if (decoded[i].snr_tenths != INT16_MAX)
+        lora_last_pkt_snr_tenths.store(decoded[i].snr_tenths, std::memory_order_release);
+      if (decoded[i].signal_tenths != INT16_MAX)
+        lora_last_pkt_signal_tenths.store(decoded[i].signal_tenths, std::memory_order_release);
       lora_store_packet(packet);
       if (!work.automatic && work.sequence != 0) {
         Serial.printf(
             "RTL_LORA_NATIVE_PACKET sequence=%lu index=%u sender=%lu destination=%lu "
-            "packet_id=%lu port=%u encrypted=%u\n",
+            "packet_id=%lu port=%u encrypted=%u snr_db=%.1f signal_dbfs=%.1f hops=%u cfo_hz=%.1f\n",
             static_cast<unsigned long>(work.sequence), static_cast<unsigned>(i),
             static_cast<unsigned long>(decoded[i].sender),
             static_cast<unsigned long>(decoded[i].destination),
             static_cast<unsigned long>(decoded[i].packet_id),
-            static_cast<unsigned>(decoded[i].port), decoded[i].encrypted ? 1u : 0u);
+            static_cast<unsigned>(decoded[i].port), decoded[i].encrypted ? 1u : 0u,
+            decoded[i].snr_tenths != INT16_MAX ? decoded[i].snr_tenths / 10.0 : 0.0,
+            decoded[i].signal_tenths != INT16_MAX ? decoded[i].signal_tenths / 10.0 : 0.0,
+            static_cast<unsigned>(decoded[i].hops),
+            decoded[i].cfo_tenths_hz / 10.0);
       }
     }
     Serial.printf("RTL_LORA_NATIVE_DONE packets=%u preambles=%lu header_failures=%lu crc_ok=%lu crc_failures=%lu encrypted=%lu raw_cfo_hz=%.1f cfo_hz=%.1f elapsed_ms=%lu sequence=%lu bytes=%u trigger_offset_samples=%u queue_ms=%lu candidate_ms=%lu clock_skew_ppm=%d drops=%lu align_shift=%d\n",
@@ -6892,28 +7019,66 @@ void lora_iq_offer(const uint8_t* iq, size_t bytes) {
     g_lora_trigger_armed = false;
     g_lora_drop_latched = false;
   }
-  lora_pre_roll_append(iq, bytes);
+  const uint8_t active_sf = lora_sf.load(std::memory_order_relaxed);
+  const uint32_t active_bw = lora_bandwidth_hz.load(std::memory_order_relaxed);
+  (void)orcsdr::lora_preamble::configure(active_sf, active_bw, kRtlSampleRateSps);
+  const uint32_t desired_d = lora_capture_decimation(active_bw);
+  if (desired_d != g_lora_decim_factor && !g_iq_rec_active.load(std::memory_order_relaxed)) {
+    g_lora_decim_factor = desired_d;
+    g_lora_decim_acc_i = 0;
+    g_lora_decim_acc_q = 0;
+    g_lora_decim_count = 0;
+    g_lora_pre_roll_write = 0;
+    g_lora_pre_roll_fill = 0;
+  }
+  const uint32_t d = g_lora_decim_factor;
+  const uint8_t* cap_iq = iq;
+  size_t cap_bytes = bytes;
+  if (d > 1) {
+    size_t out_bytes = 0;
+    for (size_t i = 0; i + 1 < bytes; i += 2) {
+      g_lora_decim_acc_i += iq[i];
+      g_lora_decim_acc_q += iq[i + 1];
+      if (++g_lora_decim_count == d) {
+        if (out_bytes + 2 <= sizeof(g_lora_decim_buf)) {
+          g_lora_decim_buf[out_bytes++] = static_cast<uint8_t>((g_lora_decim_acc_i + d / 2) / d);
+          g_lora_decim_buf[out_bytes++] = static_cast<uint8_t>((g_lora_decim_acc_q + d / 2) / d);
+        }
+        g_lora_decim_acc_i = 0;
+        g_lora_decim_acc_q = 0;
+        g_lora_decim_count = 0;
+      }
+    }
+    cap_iq = g_lora_decim_buf;
+    cap_bytes = out_bytes;
+  }
+  lora_pre_roll_append(cap_iq, cap_bytes);
   const bool preamble_mode = lora_detector_mode.load(std::memory_order_relaxed) == 1 &&
                              orcsdr::lora_preamble::ready();
   orcsdr::lora_preamble::Result preamble{};
   if (preamble_mode && lora_detector_enabled.load(std::memory_order_relaxed))
     preamble = orcsdr::lora_preamble::feed(iq, bytes);
   if (g_iq_rec_active.load(std::memory_order_relaxed)) {
-    iq_rec_append(iq, bytes);
+    iq_rec_append(cap_iq, cap_bytes);
     if (g_iq_rec_active.load(std::memory_order_relaxed) &&
         g_iq_rec_auto_triggered.load(std::memory_order_relaxed)) {
       if (preamble_mode) {
         // End after the minimum length once no strong chirp activity has been
         // seen for a while; the capture cap still bounds a runaway.
-        if (g_iq_rec_write.load(std::memory_order_relaxed) >= kLoraPreambleMinCaptureBytes &&
-            preamble.quiet_samples >= kLoraPreambleQuietSamples)
+        const size_t min_bytes = lora_preamble_min_capture_bytes(
+            g_iq_rec_sf, g_iq_rec_bandwidth_hz, g_iq_rec_sample_rate_sps);
+        const uint32_t quiet_limit =
+            lora_preamble_quiet_samples(g_iq_rec_sf, g_iq_rec_bandwidth_hz);
+        if (g_iq_rec_write.load(std::memory_order_relaxed) >= min_bytes &&
+            preamble.quiet_samples >= quiet_limit)
           iq_rec_finish();
       } else {
         const float level = rtl_signal_dbfs.load(std::memory_order_relaxed);
         const float quiet_below = lora_trigger_dbfs.load(std::memory_order_relaxed) -
                                   kLoraTriggerHysteresisDb;
-        g_lora_quiet_tail_bytes = level < quiet_below ? g_lora_quiet_tail_bytes + bytes : 0;
-        if (g_lora_quiet_tail_bytes >= kLoraQuietTailBytes) iq_rec_finish();
+        const size_t quiet_tail_limit = kLoraQuietTailBytes / std::max<uint32_t>(1u, d);
+        g_lora_quiet_tail_bytes = level < quiet_below ? g_lora_quiet_tail_bytes + cap_bytes : 0;
+        if (g_lora_quiet_tail_bytes >= quiet_tail_limit) iq_rec_finish();
       }
     }
     return;
@@ -7048,7 +7213,7 @@ bool iq_rec_stop_and_export() {
   if (!file) return finish(false);
   file.write(reinterpret_cast<const uint8_t*>("ORCIQ01\0"), 8);
   write_le32(file, 36);
-  write_le32(file, kRtlSampleRateSps);
+  write_le32(file, g_iq_rec_sample_rate_sps);
   write_le32(file, g_iq_rec_frequency_hz);
   write_le32(file, static_cast<uint32_t>(bytes));
   write_le16(file, 1);  // format 1: unsigned 8-bit interleaved I/Q
@@ -10604,6 +10769,13 @@ __attribute__((noinline)) static esp_err_t rtl_session_start(RtlBand band, uint3
                   rtl_offset_tuning_enabled.load(std::memory_order_relaxed) ? 1 : 0,
                   esp_rtl_sdr_err_to_name(offset_err));
   }
+  if (!remote && band == RtlBand::lora &&
+      rtl_has_device_capability(ESP_RTL_SDR_CAP_FREQ_CORRECTION)) {
+    const int16_t ppm = orcsdr::lora_channel::selection().dongle_ppm;
+    const esp_err_t ppm_err = esp_rtl_sdr_set_freq_correction(g_rtl, ppm);
+    Serial.printf("RTL_LORA_PPM_APPLY ppm=%d result=%s\n", static_cast<int>(ppm),
+                  esp_rtl_sdr_err_to_name(ppm_err));
+  }
   g_rtl_active_source.store(static_cast<uint8_t>(remote ? orcsdr::source::Active::remote_tcp
                                                         : orcsdr::source::Active::local_usb),
                             std::memory_order_release);
@@ -12350,13 +12522,34 @@ orcsdr::lora::Snapshot lora_dashboard_snapshot() {
   snapshot.frequency_hz = rtl_ui_frequency_hz;
   snapshot.span_hz = rtl_scope_span_hz.load(std::memory_order_relaxed);
   snapshot.sf = lora_sf.load(std::memory_order_relaxed);
+  snapshot.cr = lora_cr.load(std::memory_order_relaxed);
   snapshot.region_index = channel.region_index;
   snapshot.region_count = static_cast<uint8_t>(orcsdr::lora_channel::region_count());
-  snapshot.channel_slot = orcsdr::lora_channel::slot_for_frequency(
-      channel.region_index, snapshot.frequency_hz);
+  snapshot.preset_index = static_cast<uint8_t>(channel.preset);
+  snapshot.bw_option_index = channel.bw_option_index;
+  snapshot.ldro_mode = channel.ldro_mode;
+  snapshot.preamble_length = channel.preamble_length;
+  snapshot.sync_word = channel.sync_word;
+  snapshot.use_preset = channel.use_preset;
+  snapshot.override_frequency_hz = channel.override_frequency_hz;
+  snapshot.frequency_offset_hz = channel.frequency_offset_hz;
+  snapshot.dongle_ppm = channel.dongle_ppm;
+  snapshot.last_cfo_tenths_hz = lora_last_pkt_cfo_tenths_hz.load(std::memory_order_acquire);
+  snapshot.last_snr_tenths = lora_last_pkt_snr_tenths.load(std::memory_order_acquire);
+  snapshot.last_signal_tenths = lora_last_pkt_signal_tenths.load(std::memory_order_acquire);
+  snapshot.channel_slot = channel.override_frequency_hz != 0
+                              ? 0
+                              : channel.slot;
   snapshot.channel_count = orcsdr::lora_channel::slot_count(channel.region_index);
   snapshot.default_slot = orcsdr::lora_channel::default_slot(channel.region_index);
   snapshot.bandwidth_hz = lora_bandwidth_hz.load(std::memory_order_relaxed);
+  snapshot.ldro_effective =
+      channel.ldro_mode == 1 ? true
+      : channel.ldro_mode == 2 ? false
+      : orcsdr::lora_native::auto_ldro_for(snapshot.sf, snapshot.bandwidth_hz);
+  strlcpy(snapshot.channel_name, channel.channel_name, sizeof(snapshot.channel_name));
+  orcsdr::lora_channel::format_psk_summary(channel, snapshot.psk_summary,
+                                           sizeof(snapshot.psk_summary));
   snapshot.noise_dbfs = lora_noise_dbfs.load(std::memory_order_relaxed);
   snapshot.trigger_dbfs = lora_trigger_dbfs.load(std::memory_order_relaxed);
   snapshot.relative_dbfs = rtl_signal_dbfs.load(std::memory_order_relaxed);
@@ -12385,8 +12578,12 @@ orcsdr::lora::Snapshot lora_dashboard_snapshot() {
   snapshot.battery_percent = battery_percent_cached();
   snapshot.native_decoder_ready =
       lora_native_decoder_ready.load(std::memory_order_acquire) &&
-      snapshot.bandwidth_hz == 250000;
-  snapshot.key_loaded = snapshot.native_decoder_ready && lora_authorized_key_loaded;
+      snapshot.bandwidth_hz >= 7000 && snapshot.bandwidth_hz <= 500000;
+  snapshot.key_loaded =
+      snapshot.native_decoder_ready &&
+      (lora_authorized_key_loaded ||
+       channel.psk_mode == orcsdr::lora_channel::PskMode::custom ||
+       channel.psk_mode == orcsdr::lora_channel::PskMode::simple);
   strlcpy(snapshot.profile, lora_profile_name, sizeof(snapshot.profile));
   strlcpy(snapshot.region, lora_region_name, sizeof(snapshot.region));
   strlcpy(snapshot.log_status, lora_log_status, sizeof(snapshot.log_status));
@@ -12407,6 +12604,7 @@ orcsdr::lora::Snapshot lora_dashboard_snapshot() {
       node.id = entry->id; node.seen_ms = entry->last_ms;
       node.latitude_e7 = entry->latitude_e7; node.longitude_e7 = entry->longitude_e7;
       node.signal_tenths = entry->signal_tenths; node.snr_tenths = entry->snr_tenths;
+      node.hops = entry->hops; node.battery_percent = entry->battery_percent;
       node.favorite = entry->id == lora_favorite_node_id;
       strlcpy(node.name, entry->short_name[0] ? entry->short_name : entry->long_name, sizeof(node.name));
     }
@@ -12420,6 +12618,8 @@ orcsdr::lora::Snapshot lora_dashboard_snapshot() {
     node.longitude_e7 = position.longitude_e7;
     node.signal_tenths = position.signal_tenths;
     node.snr_tenths = position.snr_tenths;
+    node.hops = position.hops;
+    node.battery_percent = position.battery_percent;
     node.favorite = position.node == lora_favorite_node_id;
     strlcpy(node.name, position.name, sizeof(node.name));
   }
@@ -12457,6 +12657,21 @@ orcsdr::lora::Snapshot lora_dashboard_snapshot() {
   snapshot.revision ^= snapshot.iq_busy ? 16u : 0u;
   snapshot.revision ^= lora_favorite_node_id;
   snapshot.revision ^= lora_log_status_revision << 4;
+  snapshot.revision ^= (static_cast<uint32_t>(snapshot.region_index) << 1) ^
+                       (static_cast<uint32_t>(snapshot.preset_index) << 7) ^
+                       (static_cast<uint32_t>(snapshot.channel_slot) << 12) ^
+                       (static_cast<uint32_t>(snapshot.sf) << 20) ^
+                       (static_cast<uint32_t>(snapshot.cr) << 24) ^
+                       (static_cast<uint32_t>(snapshot.ldro_mode) << 28) ^
+                       (static_cast<uint32_t>(snapshot.preamble_length) << 3) ^
+                       (static_cast<uint32_t>(snapshot.sync_word) << 11) ^
+                       (static_cast<uint32_t>(static_cast<uint16_t>(snapshot.dongle_ppm)) << 14) ^
+                       (snapshot.override_frequency_hz >> 4) ^
+                       static_cast<uint32_t>(snapshot.frequency_offset_hz) ^
+                       static_cast<uint32_t>(snapshot.last_cfo_tenths_hz) ^
+                       (snapshot.use_preset ? 0x80000000u : 0u) ^
+                       orcsdr::lora_channel::djb2_hash(snapshot.channel_name) ^
+                       orcsdr::lora_channel::djb2_hash(snapshot.psk_summary);
   return snapshot;
 }
 
@@ -12625,24 +12840,217 @@ void handle_lora_dashboard_action(const orcsdr::lora::Action& action) {
       break;
     case ActionKind::channel_previous: {
       const auto& selected = orcsdr::lora_channel::selection();
+      const uint16_t max_slots = std::max<uint16_t>(
+          1, orcsdr::lora_channel::slot_count(selected.region_index));
       select_lora_channel(selected.region_index,
-                          selected.slot <= 1
-                              ? orcsdr::lora_channel::slot_count(selected.region_index)
-                              : selected.slot - 1);
+                          selected.slot <= 1 ? max_slots : selected.slot - 1);
       break;
     }
     case ActionKind::channel_next: {
       const auto& selected = orcsdr::lora_channel::selection();
+      const uint16_t max_slots = std::max<uint16_t>(
+          1, orcsdr::lora_channel::slot_count(selected.region_index));
       select_lora_channel(selected.region_index,
-                          selected.slot >= orcsdr::lora_channel::slot_count(selected.region_index)
-                              ? 1
-                              : selected.slot + 1);
+                          selected.slot >= max_slots ? 1 : selected.slot + 1);
       break;
     }
     case ActionKind::channel_select:
       select_lora_channel(orcsdr::lora_channel::selection().region_index,
                           static_cast<uint16_t>(action.value));
       break;
+    case ActionKind::channel_default:
+      select_lora_channel(orcsdr::lora_channel::selection().region_index, 0);
+      break;
+    case ActionKind::region_default_preset: {
+      const auto& reg =
+          orcsdr::lora_channel::region(orcsdr::lora_channel::selection().region_index);
+      if (orcsdr::lora_channel::set_preset(reg.default_preset, 0, preferences))
+        apply_and_retune_lora(false);
+      break;
+    }
+    case ActionKind::preset_previous: {
+      const size_t n = orcsdr::lora_channel::preset_count();
+      const size_t cur = static_cast<size_t>(orcsdr::lora_channel::selection().preset);
+      const size_t next = (cur + n - 1) % n;
+      if (orcsdr::lora_channel::set_preset(static_cast<orcsdr::lora_channel::Preset>(next),
+                                           0, preferences))
+        apply_and_retune_lora(false);
+      break;
+    }
+    case ActionKind::preset_next: {
+      const size_t n = orcsdr::lora_channel::preset_count();
+      const size_t cur = static_cast<size_t>(orcsdr::lora_channel::selection().preset);
+      const size_t next = (cur + 1) % n;
+      if (orcsdr::lora_channel::set_preset(static_cast<orcsdr::lora_channel::Preset>(next),
+                                           0, preferences))
+        apply_and_retune_lora(false);
+      break;
+    }
+    case ActionKind::preset_select:
+      if (action.value < orcsdr::lora_channel::preset_count() &&
+          orcsdr::lora_channel::set_preset(
+              static_cast<orcsdr::lora_channel::Preset>(action.value), 0, preferences))
+        apply_and_retune_lora(false);
+      break;
+    case ActionKind::set_use_preset:
+      if (orcsdr::lora_channel::set_use_preset(action.value != 0, preferences))
+        apply_and_retune_lora(false);
+      break;
+    case ActionKind::manual_bw_previous: {
+      const size_t n = orcsdr::lora_channel::bandwidth_option_count();
+      const size_t cur = orcsdr::lora_channel::selection().bw_option_index;
+      if (orcsdr::lora_channel::set_manual_bandwidth((cur + n - 1) % n, preferences))
+        apply_and_retune_lora(false);
+      break;
+    }
+    case ActionKind::manual_bw_next: {
+      const size_t n = orcsdr::lora_channel::bandwidth_option_count();
+      const size_t cur = orcsdr::lora_channel::selection().bw_option_index;
+      if (orcsdr::lora_channel::set_manual_bandwidth((cur + 1) % n, preferences))
+        apply_and_retune_lora(false);
+      break;
+    }
+    case ActionKind::manual_sf_previous: {
+      const uint8_t cur = orcsdr::lora_channel::selection().sf;
+      if (orcsdr::lora_channel::set_manual_sf(cur <= 7 ? 12 : cur - 1, preferences))
+        apply_and_retune_lora(false);
+      break;
+    }
+    case ActionKind::manual_sf_next: {
+      const uint8_t cur = orcsdr::lora_channel::selection().sf;
+      if (orcsdr::lora_channel::set_manual_sf(cur >= 12 ? 7 : cur + 1, preferences))
+        apply_and_retune_lora(false);
+      break;
+    }
+    case ActionKind::manual_cr_previous: {
+      const uint8_t cur = orcsdr::lora_channel::selection().cr;
+      if (orcsdr::lora_channel::set_manual_cr(cur <= 5 ? 8 : cur - 1, preferences))
+        apply_and_retune_lora(false);
+      break;
+    }
+    case ActionKind::manual_cr_next: {
+      const uint8_t cur = orcsdr::lora_channel::selection().cr;
+      if (orcsdr::lora_channel::set_manual_cr(cur >= 8 ? 5 : cur + 1, preferences))
+        apply_and_retune_lora(false);
+      break;
+    }
+    case ActionKind::manual_ldro_previous: {
+      const uint8_t cur = orcsdr::lora_channel::selection().ldro_mode;
+      if (orcsdr::lora_channel::set_ldro_mode(static_cast<uint8_t>((cur + 2) % 3), preferences))
+        apply_lora_channel_selection();
+      break;
+    }
+    case ActionKind::manual_ldro_next: {
+      const uint8_t cur = orcsdr::lora_channel::selection().ldro_mode;
+      if (orcsdr::lora_channel::set_ldro_mode(static_cast<uint8_t>((cur + 1) % 3), preferences))
+        apply_lora_channel_selection();
+      break;
+    }
+    case ActionKind::manual_preamble_previous:
+    case ActionKind::manual_preamble_next: {
+      static constexpr uint8_t kPreambles[] = {0, 8, 12, 16, 32};
+      const uint8_t cur = orcsdr::lora_channel::selection().preamble_length;
+      size_t idx = 0;
+      for (size_t i = 0; i < std::size(kPreambles); ++i)
+        if (kPreambles[i] == cur) { idx = i; break; }
+      const size_t next = action.kind == ActionKind::manual_preamble_next
+                              ? (idx + 1) % std::size(kPreambles)
+                              : (idx + std::size(kPreambles) - 1) % std::size(kPreambles);
+      if (orcsdr::lora_channel::set_preamble_length(kPreambles[next], preferences))
+        apply_lora_channel_selection();
+      break;
+    }
+    case ActionKind::manual_sync_word_previous:
+    case ActionKind::manual_sync_word_next: {
+      static constexpr uint8_t kSyncWords[] = {0x00, 0x2B, 0x12, 0x34};
+      const uint8_t cur = orcsdr::lora_channel::selection().sync_word;
+      size_t idx = 0;
+      for (size_t i = 0; i < std::size(kSyncWords); ++i)
+        if (kSyncWords[i] == cur) { idx = i; break; }
+      const size_t next = action.kind == ActionKind::manual_sync_word_next
+                              ? (idx + 1) % std::size(kSyncWords)
+                              : (idx + std::size(kSyncWords) - 1) % std::size(kSyncWords);
+      if (orcsdr::lora_channel::set_sync_word(kSyncWords[next], preferences))
+        apply_lora_channel_selection();
+      break;
+    }
+    case ActionKind::set_override_frequency:
+      if (orcsdr::lora_channel::set_override_frequency(action.value, preferences))
+        apply_and_retune_lora(false);
+      break;
+    case ActionKind::adjust_frequency_offset: {
+      const int32_t delta = static_cast<int32_t>(action.value);
+      const int32_t next = orcsdr::lora_channel::selection().frequency_offset_hz + delta;
+      if (orcsdr::lora_channel::set_frequency_offset(next, preferences))
+        apply_and_retune_lora(false);
+      break;
+    }
+    case ActionKind::clear_frequency_offset:
+      if (orcsdr::lora_channel::set_frequency_offset(0, preferences))
+        apply_and_retune_lora(false);
+      break;
+    case ActionKind::set_channel_name:
+      if (orcsdr::lora_channel::set_channel_name(orcsdr::lora::pending_text(), preferences))
+        apply_and_retune_lora(false);
+      break;
+    case ActionKind::set_psk_text: {
+      orcsdr::lora_channel::PskMode mode{};
+      uint8_t sid = 0, key[32]{}, klen = 0;
+      if (orcsdr::lora_channel::parse_psk_text(orcsdr::lora::pending_text(),
+                                               &mode, &sid, key, &klen)) {
+        if (mode == orcsdr::lora_channel::PskMode::custom)
+          (void)orcsdr::lora_channel::set_psk_custom(key, klen, preferences);
+        else
+          (void)orcsdr::lora_channel::set_psk_simple(mode, sid, preferences);
+        apply_lora_channel_selection();
+      }
+      break;
+    }
+    case ActionKind::cycle_psk_quick: {
+      const auto& sel = orcsdr::lora_channel::selection();
+      if (sel.psk_mode == orcsdr::lora_channel::PskMode::default_aq) {
+        (void)orcsdr::lora_channel::set_psk_simple(orcsdr::lora_channel::PskMode::none, 0, preferences);
+      } else if (sel.psk_mode == orcsdr::lora_channel::PskMode::none) {
+        (void)orcsdr::lora_channel::set_psk_simple(orcsdr::lora_channel::PskMode::simple, 2, preferences);
+      } else if (sel.psk_mode == orcsdr::lora_channel::PskMode::simple && sel.simple_psk_id < 10) {
+        (void)orcsdr::lora_channel::set_psk_simple(
+            orcsdr::lora_channel::PskMode::simple, static_cast<uint8_t>(sel.simple_psk_id + 1),
+            preferences);
+      } else {
+        (void)orcsdr::lora_channel::set_psk_simple(
+            orcsdr::lora_channel::PskMode::default_aq, 1, preferences);
+      }
+      apply_lora_channel_selection();
+      break;
+    }
+    case ActionKind::adjust_dongle_ppm: {
+      const int32_t delta = static_cast<int32_t>(action.value);
+      const int next = std::clamp<int>(
+          static_cast<int>(orcsdr::lora_channel::selection().dongle_ppm) + delta, -200, 200);
+      if (orcsdr::lora_channel::set_dongle_ppm(static_cast<int16_t>(next), preferences))
+        apply_and_retune_lora(true);
+      break;
+    }
+    case ActionKind::reset_dongle_ppm:
+      if (orcsdr::lora_channel::set_dongle_ppm(0, preferences))
+        apply_and_retune_lora(true);
+      break;
+    case ActionKind::auto_calibrate_ppm: {
+      const int32_t cfo_t = lora_last_pkt_cfo_tenths_hz.load(std::memory_order_acquire);
+      const uint32_t freq_hz = rtl_ui_frequency_hz;
+      if (cfo_t != INT32_MAX && freq_hz > 0) {
+        const double cfo_hz = static_cast<double>(cfo_t) / 10.0;
+        const int delta_ppm = static_cast<int>(
+            std::lround(cfo_hz * 1.0e6 / static_cast<double>(freq_hz)));
+        const int next_ppm = std::clamp<int>(
+            static_cast<int>(orcsdr::lora_channel::selection().dongle_ppm) + delta_ppm, -200, 200);
+        if (orcsdr::lora_channel::set_dongle_ppm(static_cast<int16_t>(next_ppm), preferences)) {
+          lora_last_pkt_cfo_tenths_hz.store(INT32_MAX, std::memory_order_release);
+          apply_and_retune_lora(true);
+        }
+      }
+      break;
+    }
     case ActionKind::open_settings:
       open_global_settings(orcsdr::settings::Section::radio_defaults);
       break;
@@ -16748,6 +17156,8 @@ void lora_store_packet(const LoraDisplayPacket& input) {
     node.received_ms = packet.received_ms;
     if (packet.signal_tenths != INT16_MAX) node.signal_tenths = packet.signal_tenths;
     if (packet.snr_tenths != INT16_MAX) node.snr_tenths = packet.snr_tenths;
+    if (packet.hops != UINT8_MAX) node.hops = packet.hops;
+    if (packet.battery_percent <= 100) node.battery_percent = packet.battery_percent;
     if (packet.latitude_e7 != INT32_MAX && packet.longitude_e7 != INT32_MAX) {
       node.latitude_e7 = packet.latitude_e7;
       node.longitude_e7 = packet.longitude_e7;
@@ -20991,6 +21401,55 @@ bool select_channel(size_t region_index, uint16_t slot, orcsdr::lora_diag::Chann
   return true;
 }
 
+bool select_preset(size_t preset_index, uint16_t slot, orcsdr::lora_diag::ChannelSelection* out) {
+  if (preset_index >= orcsdr::lora_channel::preset_count()) return false;
+  if (!orcsdr::lora_channel::set_preset(
+          static_cast<orcsdr::lora_channel::Preset>(preset_index), slot, preferences))
+    return false;
+  apply_and_retune_lora(false);
+  const auto& chosen = orcsdr::lora_channel::selection();
+  strlcpy(out->region, lora_region_name, sizeof(out->region));
+  out->slot = chosen.slot;
+  out->frequency_hz = chosen.frequency_hz;
+  return true;
+}
+
+bool set_ppm(int16_t ppm, bool auto_cal, int16_t* out_ppm) {
+  int next_ppm = ppm;
+  if (auto_cal) {
+    const int32_t cfo_t = lora_last_pkt_cfo_tenths_hz.load(std::memory_order_acquire);
+    const uint32_t freq_hz = rtl_ui_frequency_hz;
+    if (cfo_t == INT32_MAX || freq_hz == 0) return false;
+    const double cfo_hz = static_cast<double>(cfo_t) / 10.0;
+    const int delta = static_cast<int>(std::lround(cfo_hz * 1.0e6 / static_cast<double>(freq_hz)));
+    next_ppm = std::clamp<int>(
+        static_cast<int>(orcsdr::lora_channel::selection().dongle_ppm) + delta, -200, 200);
+    lora_last_pkt_cfo_tenths_hz.store(INT32_MAX, std::memory_order_release);
+  }
+  if (!orcsdr::lora_channel::set_dongle_ppm(static_cast<int16_t>(next_ppm), preferences))
+    return false;
+  apply_and_retune_lora(true);
+  if (out_ppm != nullptr) *out_ppm = orcsdr::lora_channel::selection().dongle_ppm;
+  return true;
+}
+
+bool set_manual(uint16_t bw_code, uint8_t sf, uint8_t cr, uint32_t override_hz,
+                orcsdr::lora_diag::ChannelSelection* out) {
+  const int bw_idx = orcsdr::lora_channel::find_bandwidth_option_code(bw_code);
+  if (bw_idx < 0 || sf < 7 || sf > 12 || cr < 5 || cr > 8) return false;
+  if (!orcsdr::lora_channel::set_manual_bandwidth(static_cast<size_t>(bw_idx), preferences) ||
+      !orcsdr::lora_channel::set_manual_sf(sf, preferences) ||
+      !orcsdr::lora_channel::set_manual_cr(cr, preferences) ||
+      !orcsdr::lora_channel::set_override_frequency(override_hz, preferences))
+    return false;
+  apply_and_retune_lora(false);
+  const auto& chosen = orcsdr::lora_channel::selection();
+  strlcpy(out->region, lora_region_name, sizeof(out->region));
+  out->slot = chosen.slot;
+  out->frequency_hz = chosen.frequency_hz;
+  return true;
+}
+
 size_t recent_packets(orcsdr::lora_diag::RecentPacket* out, size_t capacity) {
   LoraDisplayPacket copy[kLoraDisplayPacketCount];
   portENTER_CRITICAL(&lora_message_mux);
@@ -21036,12 +21495,14 @@ bool set_tuner_auto() {
          esp_rtl_sdr_set_tuner_gain_mode(g_rtl, ESP_RTL_SDR_GAIN_MODE_AUTO) == ESP_OK;
 }
 void write_line(const char* text) { Serial.print(text); }
+bool capture_active() { return g_iq_rec_active.load(std::memory_order_relaxed); }
 }  // namespace lora_gain_adapter
 
 const orcsdr::lora_gain_guard::Hooks kLoraGainHooks{
     lora_gain_adapter::lora_receiving, lora_gain_adapter::clipping_percent,
     lora_gain_adapter::gains,          lora_gain_adapter::set_manual_gain,
-    lora_gain_adapter::set_tuner_auto, lora_gain_adapter::write_line};
+    lora_gain_adapter::set_tuner_auto, lora_gain_adapter::write_line,
+    lora_gain_adapter::capture_active};
 
 void lora_gain_guard_tick(uint32_t now_ms) {
   orcsdr::lora_gain_guard::tick(now_ms, kLoraGainHooks);
@@ -21053,7 +21514,9 @@ const orcsdr::lora_diag::Hooks kLoraDiagHooks{
     lora_diag_adapter::write_line,      lora_diag_adapter::detector_state,
     lora_diag_adapter::counters,        lora_diag_adapter::reset_counters,
     lora_diag_adapter::request_relearn, lora_diag_adapter::set_preamble_mode,
-    lora_diag_adapter::select_channel,  lora_diag_adapter::recent_packets};
+    lora_diag_adapter::select_channel,  lora_diag_adapter::recent_packets,
+    lora_diag_adapter::select_preset,   lora_diag_adapter::set_ppm,
+    lora_diag_adapter::set_manual};
 
 // RTL_HELP lives in serial_help.cpp. The dispatcher calls it where its route used to be;
 // tools/serial_command_routes.py follows the call and checks the routing is unchanged.
@@ -22912,7 +23375,7 @@ static constexpr orcsdr::iq_transfer_engine::Hooks kIqTransferEngineHooks{
       const LoraNativeDecodeWork work{
           g_iq_rec_buf, bytes, sf, bandwidth_hz, frequency_hz, false,
           lora_capture_sequence.fetch_add(1, std::memory_order_relaxed) + 1,
-          millis(), millis(), 0};
+          millis(), millis(), 0, kRtlSampleRateSps};
       bool idle = false;
       if (!lora_native_decode_busy.compare_exchange_strong(idle, true, std::memory_order_acq_rel)) return false;
       if (xQueueSend(lora_native_decode_queue, &work, 0) != pdTRUE) {
