@@ -7,11 +7,12 @@ namespace orcsdr::dsp::stats {
 namespace {
 
 constexpr size_t kStages = static_cast<size_t>(Stage::count);
-std::atomic<uint32_t> g_stage_us[kStages]{},g_stage_max_us[kStages]{};
+std::atomic<uint64_t> g_stage_us[kStages]{};
+std::atomic<uint32_t> g_stage_max_us[kStages]{};
 std::atomic<uint32_t> g_blocks{0};
-std::atomic<uint32_t> g_total_us{0};
+std::atomic<uint64_t> g_total_us{0};
 std::atomic<uint32_t> g_max_us{0};
-std::atomic<uint32_t> g_samples{0};
+std::atomic<uint64_t> g_samples{0};
 std::atomic<uint32_t> g_queue_hwm{0};
 std::atomic<uint32_t> g_backlog_blocks{0};
 std::atomic<uint32_t> g_overload_yields{0};
@@ -60,30 +61,30 @@ void overload_yield() { g_overload_yields.fetch_add(1, std::memory_order_relaxed
 size_t format_and_reset(char* out, size_t size, uint32_t window_ms) {
   if (out == nullptr || size == 0) return 0;
   const uint32_t blocks = g_blocks.exchange(0, std::memory_order_relaxed);
-  const uint32_t total_us = g_total_us.exchange(0, std::memory_order_relaxed);
+  const uint64_t total_us = g_total_us.exchange(0, std::memory_order_relaxed);
   const uint32_t max_us = g_max_us.exchange(0, std::memory_order_relaxed);
-  const uint32_t samples = g_samples.exchange(0, std::memory_order_relaxed);
+  const uint64_t samples = g_samples.exchange(0, std::memory_order_relaxed);
   const uint32_t hwm = g_queue_hwm.exchange(0, std::memory_order_relaxed);
   const uint32_t backlog = g_backlog_blocks.exchange(0, std::memory_order_relaxed);
   const uint32_t yields = g_overload_yields.exchange(0, std::memory_order_relaxed);
-  const uint32_t window = window_ms ? window_ms : 1;
+  const uint64_t window = window_ms ? window_ms : 1;
   int n = snprintf(out, size,
-                   "RTL_DSP_STATS window_ms=%lu blocks=%lu samples_per_s=%lu load_pct=%lu "
-                   "avg_us=%lu max_us=%lu queue_hwm=%lu backlog_blocks=%lu overload_yields=%lu",
+                   "RTL_DSP_STATS window_ms=%lu blocks=%lu samples_per_s=%llu load_pct=%llu "
+                   "avg_us=%llu max_us=%lu queue_hwm=%lu backlog_blocks=%lu overload_yields=%lu",
                    static_cast<unsigned long>(window_ms), static_cast<unsigned long>(blocks),
-                   static_cast<unsigned long>(static_cast<uint64_t>(samples) * 1000u / window),
-                   static_cast<unsigned long>(static_cast<uint64_t>(total_us) / 10u / window),
-                   static_cast<unsigned long>(blocks ? total_us / blocks : 0),
+                   static_cast<unsigned long long>(samples * 1000ull / window),
+                   static_cast<unsigned long long>(total_us / 10ull / window),
+                   static_cast<unsigned long long>(blocks ? total_us / blocks : 0),
                    static_cast<unsigned long>(max_us), static_cast<unsigned long>(hwm),
                    static_cast<unsigned long>(backlog), static_cast<unsigned long>(yields));
   size_t used = n > 0 ? static_cast<size_t>(n) : 0;
   for (size_t i = 0; i < kStages && used < size; ++i) {
-    const uint32_t us = g_stage_us[i].exchange(0, std::memory_order_relaxed);
-    const uint32_t peak=g_stage_max_us[i].exchange(0,std::memory_order_relaxed);
-    n = snprintf(out + used, size - used, " %s_avg_us=%lu %s_max_us=%lu",
+    const uint64_t us = g_stage_us[i].exchange(0, std::memory_order_relaxed);
+    const uint32_t peak = g_stage_max_us[i].exchange(0, std::memory_order_relaxed);
+    n = snprintf(out + used, size - used, " %s_avg_us=%llu %s_max_us=%lu",
                  stage_name(static_cast<Stage>(i)),
-                 static_cast<unsigned long>(blocks ? us / blocks : 0),
-                 stage_name(static_cast<Stage>(i)),static_cast<unsigned long>(peak));
+                 static_cast<unsigned long long>(blocks ? us / blocks : 0),
+                 stage_name(static_cast<Stage>(i)), static_cast<unsigned long>(peak));
     if (n > 0) used += static_cast<size_t>(n);
   }
   return used < size ? used : size - 1;

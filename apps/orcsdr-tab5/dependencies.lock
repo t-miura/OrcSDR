@@ -1,6 +1,6 @@
 dependencies:
   esp_rtl_sdr:
-    component_hash: 71c907c1ab467834354ce3369f4f3c0247614b3f92c9767900bcef66829e681f
+    component_hash: 455290213cd8b11193f432c8e17b073229e17cec51601746b584acafb3788331
     dependencies:
     - name: idf
       version: '>=5.5.0'
@@ -15,7 +15,7 @@ dependencies:
     targets:
     - esp32p4
     - esp32s31
-    version: f438be0f9b0aeae0aa84a3dcec4ea7d8b061a6b9
+    version: 8d54ba868655f8f6901e6dd08ab3d68dd64123e1
   espressif/eppp_link:
     component_hash: c1369b37f2b0b427b198ae14e07e7547d3da92b95fe4dc7f949e5de560b35f21
     dependencies:
@@ -139,7 +139,7 @@ dependencies:
       type: service
     version: 0.2.20
   orcmaps:
-    component_hash: f81dcf37684c3f7989cd2f2c6841c737bf76a3b644e660973ef1161dd91d2033
+    component_hash: 3ef8f58a0b422a525670de7bd5eec3a9d82a80f4ba3dbfebec235a432d9def7a
     dependencies:
     - name: idf
       version: '>=5.0'
@@ -158,6 +158,6 @@ direct_dependencies:
 - m5stack/m5gfx
 - m5stack/m5unified
 - orcmaps
-manifest_hash: 94a6fa085bc53788c8aed658c600641d19146f971a959cd49ed75bb4333ebc8e
+manifest_hash: 9716af4182e0cf51692800c081eb7abdf3cb948260f0b7a3502c2b5bc24092ee
 target: esp32p4
 version: 2.0.0

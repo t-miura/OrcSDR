@@ -20,15 +20,17 @@ struct Config {
   float engage_clip_percent = 1.0f;    // start acting above this ...
   float release_clip_percent = 0.2f;   // ... and keep reducing until below this
   uint32_t arm_delay_ms = 8000;        // ignore the start-up gain transient after LoRa begins
-  uint32_t engage_ms = 1500;           // clipping must persist this long before acting
+  uint32_t engage_ms = 4000;           // sustained clipping required (ignores 1-2 s LoRa packet bursts)
   // The clipping figure is smoothed over about a second, so after a step it still
   // shows the old value for a while. Wait for it to settle before judging the step,
   // otherwise stale readings drive the gain far lower than the clipping requires.
   uint32_t step_interval_ms = 2500;    // time between ladder steps while reducing
   uint32_t probe_up_ms = 60000;        // clip-free time before trying one step up
+  uint32_t probe_settle_ms = 6000;     // observation window after stepping up
+  uint32_t probe_fail_ms = 2500;       // sustained clipping during probe before backing off
   uint32_t ceiling_memory_ms = 600000; // a step that caused clipping is avoided this long
   int start_gain_tenth_db = 280;       // ladder step closest to this is the first manual gain
-  int min_reduction_step_tenth_db = 20; // minimum gain drop per reduction step (avoids tiny 0.1 dB clusters)
+  int min_reduction_step_tenth_db = 20; // minimum gain delta per step (skips tiny 0.1-0.3 dB clusters)
 };
 
 enum class Phase : uint8_t { off, watching, reducing, holding };

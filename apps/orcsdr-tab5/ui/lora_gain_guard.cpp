@@ -25,7 +25,9 @@ struct State {
   uint32_t ceiling_set_ms = 0;
   bool probing = false;
   bool owns_gain = false;      // the guard wrote a manual step and the tuner AGC is not restored yet
+  int probe_prev_index = -1;   // ladder index to restore if a multi-step upward probe clips
   uint32_t probe_started_ms = 0;
+  uint32_t probe_clip_since_ms = 0;
   uint32_t reductions = 0;
   uint32_t probes = 0;
   float last_clip = 0;
@@ -72,6 +74,8 @@ void go_watching() {
   g.clipping_since_ms = 0;
   g.clean_since_ms = 0;
   g.probing = false;
+  g.probe_prev_index = -1;
+  g.probe_clip_since_ms = 0;
 }
 
 }  // namespace
@@ -129,7 +133,12 @@ void tick(uint32_t now_ms, const Hooks& hooks) {
   }
   const float clip = hooks.clipping_percent();
   g.last_clip = clip;
-  if (capturing) return;  // never pause USB bulk transfers in the middle of an active LoRa capture
+  if (capturing) {
+    // Active LoRa packet bursts must not accumulate toward sustained clipping or abort an upward probe.
+    g.clipping_since_ms = 0;
+    g.probe_clip_since_ms = 0;
+    return;  // never pause USB bulk transfers in the middle of an active LoRa capture
+  }
   if (g.phase == Phase::watching && now_ms - g.receiving_since_ms < g.config.arm_delay_ms) {
     g.clipping_since_ms = 0;  // still inside the start-up transient
     return;
@@ -142,7 +151,7 @@ void tick(uint32_t now_ms, const Hooks& hooks) {
       g.clipping_since_ms = 0;
       return;
     }
-    if (g.clipping_since_ms == 0) g.clipping_since_ms = now_ms;
+    if (g.clipping_since_ms == 0) g.clipping_since_ms = now_ms == 0 ? 1 : now_ms;
     if (now_ms - g.clipping_since_ms < g.config.engage_ms) return;
     if (!load_ladder(hooks) || hooks.set_manual_gain == nullptr) return;
     g.index = nearest_index(g.config.start_gain_tenth_db);
@@ -151,6 +160,7 @@ void tick(uint32_t now_ms, const Hooks& hooks) {
     if (!hooks.set_manual_gain(g.ladder[g.index])) { g.index = -1; return; }
     g.owns_gain = true;
     g.phase = Phase::reducing;
+    g.clipping_since_ms = 0;
     g.last_step_ms = now_ms;
     say(hooks, "RTL_LORA_GAIN_GUARD engage gain_tenth_db=%d clipping_percent=%.2f", g.ladder[g.index],
         static_cast<double>(clip));
@@ -168,6 +178,16 @@ void tick(uint32_t now_ms, const Hooks& hooks) {
              current_gain - g.ladder[next_index] < g.config.min_reduction_step_tenth_db) {
         --next_index;
       }
+      // Do not plunge into negative attenuation (e.g. FC0013 -5.4..-9.9 dB) on residual
+      // smoothing below engage_clip_percent; require genuine heavy clipping to go < 0 dB.
+      if (g.ladder[next_index] < 0 && current_gain >= 0 && clip <= g.config.engage_clip_percent) {
+        g.phase = Phase::holding;
+        g.clean_since_ms = now_ms;
+        g.clipping_since_ms = 0;
+        say(hooks, "RTL_LORA_GAIN_GUARD hold gain_tenth_db=%d clipping_percent=%.2f", g.ladder[g.index],
+            static_cast<double>(clip));
+        return;
+      }
       g.index = next_index;
       ++g.reductions;
       g.last_step_ms = now_ms;
@@ -178,41 +198,66 @@ void tick(uint32_t now_ms, const Hooks& hooks) {
     }
     g.phase = Phase::holding;
     g.clean_since_ms = now_ms;
+    g.clipping_since_ms = 0;
     say(hooks, "RTL_LORA_GAIN_GUARD hold gain_tenth_db=%d clipping_percent=%.2f", g.ladder[g.index],
         static_cast<double>(clip));
     return;
   }
 
-  // holding: stay put; periodically try one step up, and back off if that clips.
+  // holding: stay put; periodically try one meaningful step up, and back off if that clips persistently.
   if (g.probing) {
     if (clip > g.config.engage_clip_percent) {
-      g.ceiling_index = g.index;
-      g.ceiling_set_ms = now_ms;
-      --g.index;
-      g.probing = false;
-      g.clean_since_ms = now_ms;
-      hooks.set_manual_gain(g.ladder[g.index]);
-      say(hooks, "RTL_LORA_GAIN_GUARD probe_failed back_to=%d clipping_percent=%.2f", g.ladder[g.index],
-          static_cast<double>(clip));
-    } else if (now_ms - g.probe_started_ms > 5000) {
-      g.probing = false;
-      g.clean_since_ms = now_ms;
+      if (g.probe_clip_since_ms == 0) g.probe_clip_since_ms = now_ms == 0 ? 1 : now_ms;
+      if (now_ms - g.probe_clip_since_ms >= g.config.probe_fail_ms) {
+        g.ceiling_index = g.index;
+        g.ceiling_set_ms = now_ms;
+        g.index = g.probe_prev_index >= 0 ? g.probe_prev_index : (g.index > 0 ? g.index - 1 : 0);
+        g.probing = false;
+        g.probe_prev_index = -1;
+        g.probe_clip_since_ms = 0;
+        g.clean_since_ms = now_ms;
+        hooks.set_manual_gain(g.ladder[g.index]);
+        say(hooks, "RTL_LORA_GAIN_GUARD probe_failed back_to=%d clipping_percent=%.2f", g.ladder[g.index],
+            static_cast<double>(clip));
+      }
+    } else {
+      g.probe_clip_since_ms = 0;
+      if (now_ms - g.probe_started_ms >= g.config.probe_settle_ms) {
+        g.probing = false;
+        g.probe_prev_index = -1;
+        g.clean_since_ms = now_ms;
+      }
     }
     return;
   }
   if (clip > g.config.engage_clip_percent) {
-    g.phase = Phase::reducing;
-    g.last_step_ms = now_ms;
+    if (g.clipping_since_ms == 0) g.clipping_since_ms = now_ms == 0 ? 1 : now_ms;
+    if (now_ms - g.clipping_since_ms >= g.config.engage_ms) {
+      g.phase = Phase::reducing;
+      g.clipping_since_ms = 0;
+      g.last_step_ms = now_ms;
+    }
     return;
   }
+  g.clipping_since_ms = 0;
   if (clip > g.config.release_clip_percent) g.clean_since_ms = now_ms;
-  const bool can_go_up = static_cast<size_t>(g.index) + 1 < g.ladder_count &&
-                         (g.ceiling_index < 0 || g.index + 1 < g.ceiling_index);
-  if (can_go_up && now_ms - g.clean_since_ms >= g.config.probe_up_ms) {
-    ++g.index;
+  const int max_allowed = g.ceiling_index >= 0 ? g.ceiling_index - 1
+                                               : static_cast<int>(g.ladder_count) - 1;
+  if (g.index < max_allowed && now_ms - g.clean_since_ms >= g.config.probe_up_ms) {
+    const int current_gain = g.ladder[g.index];
+    int next_index = g.index + 1;
+    // Skip tiny intra-cluster steps (e.g. FC0013 5.8..7.1 dB) so recovery reaches the next LNA tier
+    // in one probe instead of crawling 0.1-0.3 dB per minute.
+    while (next_index < max_allowed &&
+           g.ladder[next_index] - current_gain < g.config.min_reduction_step_tenth_db) {
+      ++next_index;
+    }
+    g.probe_prev_index = g.index;
+    g.index = next_index;
     ++g.probes;
     g.probing = true;
     g.probe_started_ms = now_ms;
+    g.probe_clip_since_ms = 0;
     hooks.set_manual_gain(g.ladder[g.index]);
     say(hooks, "RTL_LORA_GAIN_GUARD probe gain_tenth_db=%d", g.ladder[g.index]);
   }

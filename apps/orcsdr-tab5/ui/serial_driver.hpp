@@ -40,6 +40,7 @@ struct Hooks {
   Outcome (*hf_direct)(uint32_t override_hz) = nullptr;   // UINT32_MAX = automatic, 0 = off, else a minimum in Hz
   Outcome (*bandwidth)(uint32_t hz) = nullptr;
   Outcome (*retune)(uint32_t hz) = nullptr;
+  Outcome (*usb_power_cycle)() = nullptr;
   uint32_t hf_direct_min_hz = 0;     // lowest HFDIRECT value accepted
   uint32_t hf_upconv_lo_hz = 0;      // HFDIRECT values must be below this
   uint32_t freq_min_hz = 0;          // TUNE range, both ends included

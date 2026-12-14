@@ -20,7 +20,7 @@ historical and unsupported.
 
 The portable receiver boundary is the external `esp-rtl-sdr` component
 (component 0.99.0, `v0.99` + clean-room FC0013 profile), pinned immutably at
-`f438be0f9b0aeae0aa84a3dcec4ea7d8b061a6b9` by
+`8d54ba868655f8f6901e6dd08ab3d68dd64123e1` by
 `apps/orcsdr-tab5/main/idf_component.yml` and
 `apps/orcsdr-tab5/dependencies.lock`. OrcSDR uses callback delivery and owns
 DSP, UI, storage, and product behavior above that driver. The old local USB

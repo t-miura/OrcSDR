@@ -130,6 +130,7 @@ enum class ActionKind : uint8_t {
   logging_toggle,
   clear_events,
   export_log,
+  reset_usb_dongle,
   center_map,
   follow_node,
   mark_point,

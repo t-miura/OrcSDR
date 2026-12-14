@@ -200,6 +200,7 @@
 #include "lora_preamble_detector.hpp"
 #include "lora_diag_commands.hpp"
 #include "lora_gain_guard.hpp"
+#include "lora_rx_watchdog.hpp"
 #include "realtime_log.hpp"
 #include "lora_channel_control.hpp"
 #include "lora_channels.hpp"
@@ -2463,12 +2464,18 @@ bool catalog_radio_paused = false;
 bool setup_radio_paused = false;
 std::atomic<bool> setup_receiver_inhibit{false};
 
+enum class UsbPowerCyclePhase : uint8_t { idle, stopping, power_off };
+std::atomic<UsbPowerCyclePhase> g_usb_power_cycle_phase{UsbPowerCyclePhase::idle};
+uint32_t g_usb_power_cycle_started_ms = 0;
+
 // True while an exclusive I/O client (Wi-Fi connect, probe or power-off,
-// catalog download) holds the radio paused. A hotplug start waits for it;
-// resume_radio_after_io() restarts a radio that was already running.
+// catalog download, or runtime USB-A 5V power-cycle) holds the radio paused.
+// A hotplug start waits for it; resume_radio_after_io() restarts a radio that
+// was already running.
 bool radio_io_paused() {
   return catalog_radio_paused || wifi_connect_radio_paused || wifi_poweroff_radio_paused ||
-         wifi_c6_probe_radio_paused || setup_receiver_inhibit.load(std::memory_order_acquire);
+         wifi_c6_probe_radio_paused || setup_receiver_inhibit.load(std::memory_order_acquire) ||
+         g_usb_power_cycle_phase.load(std::memory_order_acquire) != UsbPowerCyclePhase::idle;
 }
 char rtl_sdr_status[96] = "RTL-SDR: waiting for USB-A host";
 char rtl_sdr_serial[48]{};
@@ -4242,6 +4249,9 @@ uint32_t lora_channel_frequency_hz();
 void lora_gain_guard_tick(uint32_t now_ms);
 void lora_gain_guard_release();
 void lora_gain_guard_note_user_change();
+void lora_rx_watchdog_tick(uint32_t now_ms);
+bool request_rtl_usb_power_cycle(const char* reason);
+void service_rtl_usb_power_cycle();
 void lora_iq_reset_detector();
 void lora_store_packet(const LoraDisplayPacket& packet);
 bool lora_native_decoder_start();
@@ -6882,6 +6892,17 @@ void lora_native_decode_task(void*) {
     if (work.automatic) {
       count = orcsdr::lora_native::decode_capture_in_place(
           work.iq, work.bytes, work.sample_rate_sps, work.sf, work.bandwidth_hz,
+          work.frequency_hz, config, decoded, orcsdr::lora_native::kMaxPacketsPerCapture, &stats);
+    } else if (!config.trace && g_lora_decode_buf != nullptr && work.iq != g_lora_decode_buf &&
+               work.bytes <= kIqRecMaxBytes &&
+               work.bandwidth_hz * 2u <= work.sample_rate_sps) {
+      // Manual captures must leave g_iq_rec_buf immutable for RTL_IQ_GET and SD export,
+      // but g_lora_decode_buf is exclusively owned while lora_native_decode_busy is true.
+      // Copying into g_lora_decode_buf allows zero-allocation in-place preprocessing instead
+      // of allocating a ~6 MB scratch workspace out of fragmented PSRAM.
+      memcpy(g_lora_decode_buf, work.iq, work.bytes);
+      count = orcsdr::lora_native::decode_capture_in_place(
+          g_lora_decode_buf, work.bytes, work.sample_rate_sps, work.sf, work.bandwidth_hz,
           work.frequency_hz, config, decoded, orcsdr::lora_native::kMaxPacketsPerCapture, &stats);
     } else {
       count = orcsdr::lora_native::decode_capture(
@@ -12942,6 +12963,9 @@ void handle_lora_dashboard_action(const orcsdr::lora::Action& action) {
       break;
     case ActionKind::export_log:
       (void)export_lora_log_snapshot();
+      break;
+    case ActionKind::reset_usb_dongle:
+      (void)request_rtl_usb_power_cycle("ui_button");
       break;
     case ActionKind::open_channels:
       orcsdr::lora::open_channel_picker();
@@ -21724,6 +21748,105 @@ void lora_gain_guard_tick(uint32_t now_ms) {
 void lora_gain_guard_release() { orcsdr::lora_gain_guard::release(kLoraGainHooks); }
 void lora_gain_guard_note_user_change() { orcsdr::lora_gain_guard::note_user_gain_change(); }
 
+bool request_rtl_usb_power_cycle(const char* reason) {
+  if (g_usb_power_cycle_phase.load(std::memory_order_acquire) != UsbPowerCyclePhase::idle)
+    return false;
+  if (boot_init_stage != BootInitStage::ready || orcsdr::sd_transfer::active() ||
+      g_rtl_server_owner.load(std::memory_order_acquire) || rtl_remote_active())
+    return false;
+  const uint32_t now_ms = millis();
+  lora_gain_guard_release();
+  orcsdr::lora_rx_watchdog::note_usb_power_cycle(now_ms);
+  g_usb_power_cycle_started_ms = now_ms;
+  g_usb_power_cycle_phase.store(UsbPowerCyclePhase::stopping, std::memory_order_release);
+  rtl_restart_requested.store(false, std::memory_order_release);
+  rtl_capture_requested.store(false, std::memory_order_release);
+  rtl_hotplug_resume_pending.store(false, std::memory_order_release);
+  rtl_stop_requested.store(true, std::memory_order_release);
+  set_rtl_sdr_status("RTL-SDR: resetting USB-A 5V...");
+  rtl_stream_ui_refresh_pending.store(true, std::memory_order_release);
+  Serial.printf("RTL_USB_POWER_CYCLE start reason=%s off_ms=1000\n",
+                reason != nullptr ? reason : "manual");
+  return true;
+}
+
+void service_rtl_usb_power_cycle() {
+  const UsbPowerCyclePhase phase = g_usb_power_cycle_phase.load(std::memory_order_acquire);
+  if (phase == UsbPowerCyclePhase::idle) return;
+  const uint32_t now_ms = millis();
+  const uint32_t elapsed_ms = now_ms - g_usb_power_cycle_started_ms;
+  if (phase == UsbPowerCyclePhase::stopping) {
+    const RtlCaptureState st = rtl_capture_state.load(std::memory_order_acquire);
+    const bool stream_active = (st == RtlCaptureState::running || st == RtlCaptureState::queued);
+    if (stream_active && elapsed_ms < 3500u) return;
+    M5.Power.setExtOutput(false, m5::ext_USB);
+    g_usb_power_cycle_started_ms = now_ms;
+    g_usb_power_cycle_phase.store(UsbPowerCyclePhase::power_off, std::memory_order_release);
+    set_rtl_sdr_status("RTL-SDR: USB-A 5V off (1s)");
+    rtl_stream_ui_refresh_pending.store(true, std::memory_order_release);
+    Serial.printf("RTL_USB_POWER_CYCLE power_off wait_ms=%lu stream_active=%d\n",
+                  static_cast<unsigned long>(elapsed_ms), stream_active ? 1 : 0);
+    return;
+  }
+  if (phase == UsbPowerCyclePhase::power_off) {
+    if (elapsed_ms < 1000u) return;
+    M5.Power.setExtOutput(true, m5::ext_USB);
+    rtl_stop_requested.store(false, std::memory_order_release);
+    g_usb_power_cycle_phase.store(UsbPowerCyclePhase::idle, std::memory_order_release);
+    set_rtl_sdr_status("RTL-SDR: USB-A 5V restored");
+    rtl_stream_ui_refresh_pending.store(true, std::memory_order_release);
+    Serial.println("RTL_USB_POWER_CYCLE power_on");
+  }
+}
+
+void lora_rx_watchdog_tick(uint32_t now_ms) {
+  static uint32_t last_tick_ms = 0;
+  if (last_tick_ms != 0 && now_ms - last_tick_ms < 500u) return;
+  last_tick_ms = now_ms;
+
+  orcsdr::lora_rx_watchdog::Sample sample{};
+  sample.lora_usb_receiving =
+      rtl_ui_band == RtlBand::lora && !rtl_remote_active() && rtl_usb_device_ready() &&
+      !orcsdr::rf_lab::active() && !orcsdr::lora_channel::survey_active() &&
+      rtl_capture_state.load(std::memory_order_acquire) == RtlCaptureState::running;
+  sample.capture_active = g_iq_rec_active.load(std::memory_order_relaxed);
+  sample.frequency_hz = rtl_ui_frequency_hz;
+  sample.noise_dbfs = lora_noise_dbfs.load(std::memory_order_relaxed);
+  sample.pd_fires = orcsdr::lora_preamble::status().fires;
+  sample.crc_ok = lora_native_crc_ok.load(std::memory_order_relaxed);
+  if (sample.lora_usb_receiving && g_rtl != nullptr) {
+    esp_rtl_sdr_gain_mode_t mode = ESP_RTL_SDR_GAIN_MODE_AUTO;
+    if (esp_rtl_sdr_get_tuner_gain_mode(g_rtl, &mode) == ESP_OK)
+      sample.gain_auto = (mode == ESP_RTL_SDR_GAIN_MODE_AUTO);
+    int gain_tenth_db = 0;
+    if (esp_rtl_sdr_get_tuner_gain(g_rtl, &gain_tenth_db) == ESP_OK)
+      sample.gain_tenth_db = gain_tenth_db;
+  }
+
+  const uint32_t prev_recoveries = orcsdr::lora_rx_watchdog::status(now_ms).recoveries;
+  const auto action = orcsdr::lora_rx_watchdog::tick(now_ms, sample);
+  const auto st = orcsdr::lora_rx_watchdog::status(now_ms);
+  if (st.recoveries != prev_recoveries) {
+    Serial.printf("RTL_LORA_WATCHDOG recovered=1 baseline_dbfs=%.1f noise_dbfs=%.1f recoveries=%lu\n",
+                  static_cast<double>(st.baseline_dbfs), static_cast<double>(st.last_noise_dbfs),
+                  static_cast<unsigned long>(st.recoveries));
+  }
+  if (action == orcsdr::lora_rx_watchdog::Action::soft_restart) {
+    Serial.printf("RTL_LORA_WATCHDOG action=soft_restart baseline_dbfs=%.1f noise_dbfs=%.1f "
+                  "soft_restarts=%lu\n",
+                  static_cast<double>(st.baseline_dbfs), static_cast<double>(st.last_noise_dbfs),
+                  static_cast<unsigned long>(st.soft_restarts));
+    rtl_restart_requested.store(true, std::memory_order_release);
+    rtl_stop_requested.store(true, std::memory_order_release);
+  } else if (action == orcsdr::lora_rx_watchdog::Action::usb_power_cycle) {
+    Serial.printf("RTL_LORA_WATCHDOG action=usb_power_cycle baseline_dbfs=%.1f noise_dbfs=%.1f "
+                  "usb_resets=%lu\n",
+                  static_cast<double>(st.baseline_dbfs), static_cast<double>(st.last_noise_dbfs),
+                  static_cast<unsigned long>(st.usb_resets));
+    (void)request_rtl_usb_power_cycle("lora_watchdog");
+  }
+}
+
 const orcsdr::lora_diag::Hooks kLoraDiagHooks{
     lora_diag_adapter::write_line,          lora_diag_adapter::detector_state,
     lora_diag_adapter::counters,            lora_diag_adapter::reset_counters,
@@ -22184,6 +22307,10 @@ static orcsdr::serial_driver::Outcome serial_driver_bandwidth(uint32_t bandwidth
 static orcsdr::serial_driver::Outcome serial_driver_retune(uint32_t frequency_hz) {
   return serial_driver_outcome(esp_rtl_sdr_retune_hz(g_rtl, frequency_hz));
 }
+static orcsdr::serial_driver::Outcome serial_driver_usb_power_cycle() {
+  return serial_driver_outcome(request_rtl_usb_power_cycle("serial") ? ESP_OK
+                                                                     : ESP_ERR_INVALID_STATE);
+}
 static constexpr orcsdr::serial_driver::Hooks kSerialDriverHooks{
     [](const char* text) { Serial.print(text); },
     [](const char* text) { Serial.println(text); },
@@ -22197,6 +22324,7 @@ static constexpr orcsdr::serial_driver::Hooks kSerialDriverHooks{
     serial_driver_hf_direct,
     serial_driver_bandwidth,
     serial_driver_retune,
+    serial_driver_usb_power_cycle,
     kRtlHfDirectMinHz,
     ESP_RTL_SDR_HF_UPCONV_LO_HZ,
     ESP_RTL_SDR_FREQ_MIN_HZ,
@@ -24689,7 +24817,9 @@ void loop() {
   service_visualizer();
   service_rf_lab();
   lora_capture_watchdog();
+  service_rtl_usb_power_cycle();
   lora_gain_guard_tick(millis());
+  lora_rx_watchdog_tick(millis());
   orcsdr::realtime_log::drain([](const char* line) { Serial.print(line); });
   if (rtl_stream_spectrum_pending.exchange(false, std::memory_order_acq_rel) &&
       !orcsdr::visualizer::active() && !orcsdr::rf_lab::active() &&

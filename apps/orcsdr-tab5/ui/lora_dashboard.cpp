@@ -92,6 +92,13 @@ constexpr Rect kOvSetupBtn{518, 578, 234, 48};
 constexpr Rect kOvChanBtn{765, 578, 234, 48};
 constexpr Rect kOvLogBtn{1012, 578, 236, 48};
 
+// RF Health bottom 5-button bar (x=24..1248, aligned with Overview bar)
+constexpr Rect kHealthScanBtn{24, 578, 234, 48};
+constexpr Rect kHealthRecBtn{271, 578, 234, 48};
+constexpr Rect kHealthExportBtn{518, 578, 234, 48};
+constexpr Rect kHealthClearBtn{765, 578, 234, 48};
+constexpr Rect kHealthResetUsbBtn{1012, 578, 236, 48};
+
 // Traffic scroll buttons (enlarged for reliable touch)
 constexpr Rect kTrafUpBtn{1182, 248, 52, 64};
 constexpr Rect kTrafDnBtn{1182, 534, 52, 64};
@@ -840,10 +847,11 @@ void draw_health_static() {
   M5.Display.drawRect(42, 300, 770, 130, kGrid);
   card(854, 248, 394, 310);
   text("RECENT EVENTS", 878, 273, kGreen, 2, middle_left);
-  button(24, 578, 242, 48, "SCAN BAND", kCyan);
-  button(284, 578, 242, 48, "RECORD IQ", kCyan);
-  button(544, 578, 242, 48, "EXPORT LOG", kCyan);
-  button(804, 578, 242, 48, "CLEAR EVENTS", kCyan);
+  button(kHealthScanBtn, "SCAN BAND", kCyan);
+  button(kHealthRecBtn, "RECORD IQ", kCyan);
+  button(kHealthExportBtn, "EXPORT LOG", kCyan);
+  button(kHealthClearBtn, "CLEAR EVENTS", kCyan);
+  button(kHealthResetUsbBtn, "RESET USB", kYellow);
 }
 
 void split_message(const char* value, size_t line_chars, char* first, char* second) {
@@ -1558,9 +1566,9 @@ void draw_action_buttons() {
              static_cast<unsigned long>(g_snapshot.survey_progress),
              static_cast<unsigned>(lora_channel::survey_span_count()));
   }
-  const int scan_x = g_view == View::overview ? kOvScanBtn.x : 24;
-  const int record_x = g_view == View::overview ? kOvRecBtn.x : 284;
-  const int width = g_view == View::overview ? kOvScanBtn.w : 242;
+  const int scan_x = g_view == View::overview ? kOvScanBtn.x : kHealthScanBtn.x;
+  const int record_x = g_view == View::overview ? kOvRecBtn.x : kHealthRecBtn.x;
+  const int width = g_view == View::overview ? kOvScanBtn.w : kHealthScanBtn.w;
   button(scan_x, 578, width, 48, scan_label,
          g_snapshot.survey_active ? kGreen : kCyan, g_snapshot.survey_active);
   const char* record_label = g_snapshot.iq_recording ? "CAPTURING IQ"
@@ -2538,10 +2546,11 @@ Action handle_touch(int32_t x, int32_t y) {
     if (hit(x, y, 228, 584, 190, 48)) return {ActionKind::follow_node};
     if (hit(x,y,664,584,200,48)) {map_control(MapControl::receiver);return {};}
   } else {
-    if (hit(x, y, 24, 578, 242, 48)) return {ActionKind::scan_toggle};
-    if (hit(x, y, 284, 578, 242, 48)) return {ActionKind::record_iq_toggle};
-    if (hit(x, y, 544, 578, 242, 48)) return {ActionKind::export_log};
-    if (hit(x, y, 804, 578, 242, 48)) return {ActionKind::clear_events};
+    if (hit(x, y, kHealthScanBtn)) return {ActionKind::scan_toggle};
+    if (hit(x, y, kHealthRecBtn)) return {ActionKind::record_iq_toggle};
+    if (hit(x, y, kHealthExportBtn)) return {ActionKind::export_log};
+    if (hit(x, y, kHealthClearBtn)) return {ActionKind::clear_events};
+    if (hit(x, y, kHealthResetUsbBtn)) return {ActionKind::reset_usb_dongle};
   }
   return {};
 }
@@ -2816,6 +2825,13 @@ bool self_check() {
   const bool msg_controls_ok =
       handle_touch(kMsgEditChBtn.x + 20, kMsgEditChBtn.y + 10).kind == ActionKind::open_mesh_channels &&
       handle_touch(kMsgClearBtn.x + 20, kMsgClearBtn.y + 10).kind == ActionKind::clear_channel_messages;
+  g_view = View::rf_health;
+  const bool health_controls_ok =
+      handle_touch(kHealthScanBtn.x + 20, kHealthScanBtn.y + 20).kind == ActionKind::scan_toggle &&
+      handle_touch(kHealthRecBtn.x + 20, kHealthRecBtn.y + 20).kind == ActionKind::record_iq_toggle &&
+      handle_touch(kHealthExportBtn.x + 20, kHealthExportBtn.y + 20).kind == ActionKind::export_log &&
+      handle_touch(kHealthClearBtn.x + 20, kHealthClearBtn.y + 20).kind == ActionKind::clear_events &&
+      handle_touch(kHealthResetUsbBtn.x + 20, kHealthResetUsbBtn.y + 20).kind == ActionKind::reset_usb_dongle;
   g_snapshot = saved_snapshot;
   g_node_filter = saved_node_filter;
   g_traffic_filter = saved_traffic_filter;
@@ -2826,7 +2842,7 @@ bool self_check() {
   g_traffic_offset = saved_traffic_offset;
   g_local_dirty = false;
   if (!filter_ok || !controls_ok || !traffic_scroll_ok || !traffic_controls_ok ||
-      !traffic_filter_ok || !ov_controls_ok || !msg_controls_ok) return false;
+      !traffic_filter_ok || !ov_controls_ok || !msg_controls_ok || !health_controls_ok) return false;
   return audio_header::self_check() && lora_channel::self_check() &&
          lora_channels::self_check() && lora_messages::self_check();
 }

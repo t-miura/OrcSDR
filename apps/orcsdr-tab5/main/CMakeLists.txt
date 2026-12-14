@@ -273,6 +273,7 @@ idf_component_register(
         "../ui/lora_preamble_detector.cpp"
         "../ui/lora_diag_commands.cpp"
         "../ui/lora_gain_guard.cpp"
+        "../ui/lora_rx_watchdog.cpp"
         "../ui/realtime_log.cpp"
         "../ui/lora_channel_control.cpp"
         "../ui/lora_channels.cpp"

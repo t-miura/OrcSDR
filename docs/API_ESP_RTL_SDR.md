@@ -3,7 +3,7 @@
 The public driver API is maintained in
 [`hardcoreerik/esp-rtl-sdr`](https://github.com/hardcoreerik/esp-rtl-sdr).
 Current OrcSDR uses driver component 0.99.0 (`v0.99` + clean-room FC0013 profile) at immutable
-commit `f438be0f9b0aeae0aa84a3dcec4ea7d8b061a6b9`. The same SHA is recorded in
+commit `8d54ba868655f8f6901e6dd08ab3d68dd64123e1`. The same SHA is recorded in
 `apps/orcsdr-tab5/main/idf_component.yml` and
 `apps/orcsdr-tab5/dependencies.lock`.
 

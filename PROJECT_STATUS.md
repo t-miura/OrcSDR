@@ -11,7 +11,7 @@ Current source includes the Stage-1 optimized production DSP path (formerly the 
 `ORCSDR_DSP_LAB=1`, and are not WFM audio integrations. The dated
 [DSP closeout](docs/validation/dsp-stage1-stage2-closeout-2026-09-27.md) records their evidence.
 
-The Tab5 firmware pins `esp_rtl_sdr` at `f438be0f9b0aeae0aa84a3dcec4ea7d8b061a6b9` (component 0.99.0 + clean-room FC0013 profile on top of `v0.99`). It contains the PC-measured V4L/V4/V3c gain, AGC, bias and
+The Tab5 firmware pins `esp_rtl_sdr` at `8d54ba868655f8f6901e6dd08ab3d68dd64123e1` (component 0.99.0 + clean-room FC0013 profile on top of `v0.99`). It contains the PC-measured V4L/V4/V3c gain, AGC, bias and
 tuner-bandwidth controls, the V4L HF upconverter route, an optional direct HF route that OrcSDR uses on CB
 for the V4L and V4, and the live tuner-bandwidth fixes documented in
 [`docs/testing/v3c-tuner-bandwidth-transition-2026-09-28.md`](docs/testing/v3c-tuner-bandwidth-transition-2026-09-28.md).
@@ -50,7 +50,7 @@ and the [2026-11-04 documentation audit](docs/DOCUMENTATION_STATUS_AUDIT_2026-11
 | ESP-IDF | 5.5.4 |
 | ESP-Hosted host/C6 | 3.0.6 / 3.0.6 over Tab5 SDIO at the qualified 10 MHz clock |
 | M5Unified / M5GFX | 0.2.20 / 0.2.27 |
-| `esp-rtl-sdr` | component 0.99.0 (`v0.99` + clean-room FC0013 profile), immutable pin `f438be0f9b0aeae0aa84a3dcec4ea7d8b061a6b9` in the manifest and lock file; Tab5 FC0013 bring-up/streaming/gain/hot-retune/OTA checks passed (2026-12-14); broader cross-dongle Tab5 regression remains pending |
+| `esp-rtl-sdr` | component 0.99.0 (`v0.99` + clean-room FC0013 profile), immutable pin `8d54ba868655f8f6901e6dd08ab3d68dd64123e1` in the manifest and lock file; Tab5 FC0013 bring-up/streaming/gain/hot-retune/OTA checks passed (2026-12-14); broader cross-dongle Tab5 regression remains pending |
 | USB implementation | Current `esp-rtl-sdr` path; the legacy USB source is compiled out but remains in source. |
 | Radio policy | Receive-only. Transmission is Not Implemented. |
 

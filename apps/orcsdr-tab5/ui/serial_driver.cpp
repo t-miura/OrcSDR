@@ -98,8 +98,13 @@ bool handle_command(const char* command, bool authenticated, const Hooks& hooks)
       }
       result = hooks.retune(static_cast<uint32_t>(frequency_hz));
     }
+    else if (strcmp(action, "USB_RESET") == 0) {
+      result = hooks.usb_power_cycle != nullptr
+                   ? hooks.usb_power_cycle()
+                   : Outcome{false, "ESP_ERR_NOT_SUPPORTED"};
+    }
     else {
-      hooks.write_line("RTL_DRIVER_INVALID use STATUS|SELF_CHECK|TUNE <HZ>|OFFSET ON|OFF|HFDIRECT AUTO|OFF|<24000000..28799999>|GAINMODE AUTO|MANUAL|GAIN <-99..496>|RTLAGC ON|OFF|BIAS ON|OFF|BW <hz|0>");
+      hooks.write_line("RTL_DRIVER_INVALID use STATUS|SELF_CHECK|TUNE <HZ>|OFFSET ON|OFF|HFDIRECT AUTO|OFF|<24000000..28799999>|GAINMODE AUTO|MANUAL|GAIN <-99..496>|RTLAGC ON|OFF|BIAS ON|OFF|BW <hz|0>|USB_RESET");
       return true;
     }
     say(hooks, "RTL_DRIVER_RESULT action=\"%s\" accepted=%d result=%s\n", action, result.accepted ? 1 : 0, result.name);

@@ -39,6 +39,7 @@ Hooks make_hooks() {
   hooks.hf_direct = [](uint32_t hz) -> Outcome { g_calls.push_back("hfdirect " + std::to_string(hz)); return answer(); };
   hooks.bandwidth = [](uint32_t hz) -> Outcome { g_calls.push_back("bw " + std::to_string(hz)); return answer(); };
   hooks.retune = [](uint32_t hz) -> Outcome { g_calls.push_back("tune " + std::to_string(hz)); return answer(); };
+  hooks.usb_power_cycle = []() -> Outcome { g_calls.push_back("usb_reset"); return answer(); };
   hooks.hf_direct_min_hz = 24000000u;
   hooks.hf_upconv_lo_hz = 28800000u;
   hooks.freq_min_hz = 24000u;
@@ -138,6 +139,7 @@ int main() {
   run_ok("RTL_DRIVER TUNE 24000", "TUNE 24000", {"tune 24000"});
   run_ok("RTL_DRIVER TUNE 162550000", "TUNE 162550000", {"tune 162550000"});
   run_ok("RTL_DRIVER TUNE 1766000000", "TUNE 1766000000", {"tune 1766000000"});
+  run_ok("RTL_DRIVER USB_RESET", "USB_RESET", {"usb_reset"});
 
   // A refusal from the driver is reported as accepted=0 with the driver's own name for it.
   g_accept = false;
@@ -170,7 +172,7 @@ int main() {
                           "RTL_DRIVER RTLAGC", "RTL_DRIVER RTLAGC MAYBE", "RTL_DRIVER BIAS", "RTL_DRIVER BIAS ON ", "RTL_DRIVER HFDIRECT",
                           "RTL_DRIVER BW", "RTL_DRIVER TUNE", "RTL_DRIVER SELF_CHECK "}) {
     run_invalid(bad,
-                "RTL_DRIVER_INVALID use STATUS|SELF_CHECK|TUNE <HZ>|OFFSET ON|OFF|HFDIRECT AUTO|OFF|<24000000..28799999>|GAINMODE AUTO|MANUAL|GAIN <-99..496>|RTLAGC ON|OFF|BIAS ON|OFF|BW <hz|0>");
+                "RTL_DRIVER_INVALID use STATUS|SELF_CHECK|TUNE <HZ>|OFFSET ON|OFF|HFDIRECT AUTO|OFF|<24000000..28799999>|GAINMODE AUTO|MANUAL|GAIN <-99..496>|RTLAGC ON|OFF|BIAS ON|OFF|BW <hz|0>|USB_RESET");
   }
 
   // Lines that are not ours fall through to the dispatcher (RTL_DRIVER STATUS has its own route earlier).

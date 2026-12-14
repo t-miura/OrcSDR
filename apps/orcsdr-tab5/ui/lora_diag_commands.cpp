@@ -10,6 +10,7 @@
 #include "lora_message_store.hpp"
 #include "lora_native_decoder.hpp"
 #include "lora_preamble_detector.hpp"
+#include "lora_rx_watchdog.hpp"
 
 namespace orcsdr::lora_diag {
 namespace {
@@ -362,6 +363,33 @@ bool handle_recent(const char* command, const Hooks& hooks) {
   return true;
 }
 
+bool handle_watchdog(const char* command, bool authenticated, const Hooks& hooks) {
+  static constexpr char kPrefix[] = "RTL_LORA_WATCHDOG ";
+  if (strncmp(command, kPrefix, sizeof(kPrefix) - 1) != 0) return false;
+  const char* args = command + sizeof(kPrefix) - 1;
+  if (strcmp(args, "STATUS") == 0) {
+    const auto s = lora_rx_watchdog::status();
+    emit(hooks,
+         "RTL_LORA_WATCHDOG_STATUS enabled=%s stage=%s baseline_valid=%d baseline_dbfs=%.1f "
+         "noise_dbfs=%.1f anomaly_ms=%lu soft_restarts=%lu usb_resets=%lu recoveries=%lu",
+         s.enabled ? "on" : "off", lora_rx_watchdog::stage_name(s.stage),
+         s.baseline_valid ? 1 : 0, static_cast<double>(s.baseline_dbfs),
+         static_cast<double>(s.last_noise_dbfs), static_cast<unsigned long>(s.anomaly_ms),
+         static_cast<unsigned long>(s.soft_restarts), static_cast<unsigned long>(s.usb_resets),
+         static_cast<unsigned long>(s.recoveries));
+    return true;
+  }
+  if (denied(hooks, authenticated, "RTL_LORA_WATCHDOG")) return true;
+  if (strcmp(args, "ON") == 0 || strcmp(args, "OFF") == 0) {
+    const bool on = args[1] == 'N';
+    lora_rx_watchdog::set_enabled(on);
+    emit(hooks, "RTL_LORA_WATCHDOG_OK enabled=%s", on ? "on" : "off");
+    return true;
+  }
+  emit(hooks, "RTL_LORA_WATCHDOG_ERROR usage=RTL_LORA_WATCHDOG STATUS|ON|OFF");
+  return true;
+}
+
 }  // namespace
 
 bool handle_command(const char* command, bool authenticated, const Hooks& hooks) {
@@ -369,7 +397,8 @@ bool handle_command(const char* command, bool authenticated, const Hooks& hooks)
   return handle_detector(command, authenticated, hooks) ||
          handle_decoder(command, authenticated, hooks) ||
          handle_stats(command, authenticated, hooks) ||
-         handle_plan(command, authenticated, hooks) || handle_recent(command, hooks);
+         handle_plan(command, authenticated, hooks) || handle_recent(command, hooks) ||
+         handle_watchdog(command, authenticated, hooks);
 }
 
 }  // namespace orcsdr::lora_diag
