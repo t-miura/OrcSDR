@@ -202,6 +202,8 @@
 #include "lora_gain_guard.hpp"
 #include "realtime_log.hpp"
 #include "lora_channel_control.hpp"
+#include "lora_channels.hpp"
+#include "lora_message_store.hpp"
 #include "location_estimate.hpp"
 #include "setup_ui.hpp"
 #include "orc_badge.hpp"
@@ -1348,6 +1350,8 @@ struct FmPreset {
 static FmPreset fm_presets[kFmPresetCapacity];
 static int fm_preset_count = 0;
 static orcsdr::PendingSave<orcsdr::fmconfig::Config> fm_config_pending;  // written to FM.cfg by loop()
+static orcsdr::PendingSave<orcsdr::lora_channels::Table> lora_channels_pending;  // written to lora_channels.cfg by loop()
+static std::atomic<uint32_t> lora_channels_revision{0};
 static int fm_preset_scroll_top = 0;
 static std::atomic<bool> rtl_fm_preset_scan_requested{false};
 static std::atomic<bool> rtl_fm_preset_scan_cancel{false};
@@ -5786,6 +5790,97 @@ void apply_and_retune_lora(bool apply_ppm = false) {
   }
 }
 
+void sync_mesh_channels_primary_from_selection() {
+  const auto& sel = orcsdr::lora_channel::selection();
+  orcsdr::lora_channels::PskKind kind = orcsdr::lora_channels::PskKind::short_byte;
+  uint8_t sb = 1;
+  if (sel.psk_mode == orcsdr::lora_channel::PskMode::none) {
+    kind = orcsdr::lora_channels::PskKind::none;
+    sb = 0;
+  } else if (sel.psk_mode == orcsdr::lora_channel::PskMode::simple) {
+    kind = orcsdr::lora_channels::PskKind::short_byte;
+    sb = sel.simple_psk_id;
+  } else if (sel.psk_mode == orcsdr::lora_channel::PskMode::custom) {
+    kind = orcsdr::lora_channels::PskKind::custom;
+    sb = 0;
+  }
+  orcsdr::lora_channels::sync_primary_from_parts(sel.channel_name, kind, sb,
+                                                 sel.custom_psk, sel.custom_psk_len);
+}
+
+bool sync_selection_primary_from_mesh_channels() {
+  const auto ch0 = orcsdr::lora_channels::channel_at(0);
+  const auto& sel = orcsdr::lora_channel::selection();
+  bool freq_changed = false;
+  if (std::strcmp(ch0.name, sel.channel_name) != 0) {
+    const uint32_t before_hz = sel.frequency_hz;
+    (void)orcsdr::lora_channel::set_channel_name(ch0.name, preferences);
+    freq_changed = (orcsdr::lora_channel::selection().frequency_hz != before_hz);
+  }
+  if (ch0.psk_kind == orcsdr::lora_channels::PskKind::none) {
+    (void)orcsdr::lora_channel::set_psk_simple(orcsdr::lora_channel::PskMode::none, 0, preferences);
+  } else if (ch0.psk_kind == orcsdr::lora_channels::PskKind::short_byte) {
+    const auto mode = ch0.short_byte == 1 ? orcsdr::lora_channel::PskMode::default_aq
+                                          : orcsdr::lora_channel::PskMode::simple;
+    (void)orcsdr::lora_channel::set_psk_simple(mode, ch0.short_byte, preferences);
+  } else if (ch0.psk_kind == orcsdr::lora_channels::PskKind::custom &&
+             (ch0.custom_len == 16 || ch0.custom_len == 32)) {
+    (void)orcsdr::lora_channel::set_psk_custom(ch0.custom_key, ch0.custom_len, preferences);
+  }
+  return freq_changed;
+}
+
+void commit_mesh_channels_change(bool sync_primary_to_selection) {
+  bool freq_changed = false;
+  if (sync_primary_to_selection) {
+    freq_changed = sync_selection_primary_from_mesh_channels();
+  }
+  (void)orcsdr::lora_channels::save_nvs(preferences);
+  orcsdr::lora_channels::set_sd_synced(false);
+  lora_channels_pending.put(orcsdr::lora_channels::snapshot());
+  lora_channels_revision.fetch_add(1, std::memory_order_release);
+  if (freq_changed) apply_and_retune_lora(false);
+  else apply_lora_channel_selection();
+}
+
+bool load_lora_channels_config(bool sd_reload_only = false) {
+  sync_mesh_channels_primary_from_selection();
+  if (!sd_reload_only) {
+    orcsdr::lora_channels::load_nvs(preferences);
+  }
+  bool loaded_from_sd = false;
+  if (ensure_tab5_sd() && g_sd_fs != nullptr) {
+    orcsdr::lora_channels::Table file_table{};
+    char err[64]{};
+    const auto res = orcsdr::lora_channels::load_file(
+        *g_sd_fs, orcsdr::lora_channels::kConfigPath, orcsdr::lora_channels::channel_at(0),
+        &file_table, err, sizeof(err));
+    if (res == orcsdr::lora_channels::LoadResult::ok) {
+      (void)orcsdr::lora_channels::set_table(file_table, &preferences);
+      orcsdr::lora_channels::set_sd_synced(true);
+      const bool freq_changed = sync_selection_primary_from_mesh_channels();
+      if (freq_changed) apply_and_retune_lora(false);
+      else apply_lora_channel_selection();
+      loaded_from_sd = true;
+      Serial.printf("RTL_LORA_CHANNELS_LOAD source=sd count=%u path=%s\n",
+                    static_cast<unsigned>(orcsdr::lora_channels::enabled_count()),
+                    orcsdr::lora_channels::kConfigPath);
+    } else if (res == orcsdr::lora_channels::LoadResult::missing) {
+      orcsdr::lora_channels::set_sd_synced(false);
+      if (!sd_reload_only) {
+        lora_channels_pending.put(orcsdr::lora_channels::snapshot());
+        Serial.printf("RTL_LORA_CHANNELS_INIT source=nvs count=%u create_sd=1\n",
+                      static_cast<unsigned>(orcsdr::lora_channels::enabled_count()));
+      }
+    } else {
+      orcsdr::lora_channels::set_sd_synced(false);
+      Serial.printf("RTL_LORA_CHANNELS_ERROR detail=\"%s\"\n", err);
+    }
+  }
+  lora_channels_revision.fetch_add(1, std::memory_order_release);
+  return loaded_from_sd;
+}
+
 void select_lora_channel(size_t region_index, uint16_t slot) {
   if (!orcsdr::lora_channel::choose(region_index, slot, preferences)) return;
   apply_and_retune_lora(false);
@@ -6127,9 +6222,19 @@ void lora_sd_log_task(void*) {
                   LoraDisplayPacket record{};
                   if (!overflow && orcsdr::lora_history::parse_line(line, used, &record)) {
                     record.received_ms = 0;  // old boot's uptime is not a live age
+                    char sender_name[32]{};
                     portENTER_CRITICAL(&lora_message_mux);
                     lora_history.observe(record);
+                    if (const auto* n = lora_history.find(record.sender)) {
+                      strlcpy(sender_name, n->short_name[0] ? n->short_name : n->long_name,
+                              sizeof(sender_name));
+                    }
                     portEXIT_CRITICAL(&lora_message_mux);
+                    if (record.port == 1 &&
+                        record.channel_index < orcsdr::lora_channels::kMaxChannels &&
+                        record.text[0] != '\0') {
+                      (void)orcsdr::lora_messages::observe(record, sender_name, false);
+                    }
                     lora_history_replayed.fetch_add(1);
                   } else lora_history_rejected.fetch_add(1);
                   used = 0; overflow = false;
@@ -6739,28 +6844,38 @@ void lora_native_decode_task(void*) {
                       lora_candidate_after_trigger_samples(work.sf, work.bandwidth_hz,
                                                            work.sample_rate_sps))
             : 0;
-    uint8_t active_psk[32]{};
-    size_t active_psk_bytes = 0;
-    bool try_default_psk = true;
+    const auto ch_table = orcsdr::lora_channels::snapshot();
     const auto sel_snap = orcsdr::lora_channel::selection();
-    orcsdr::lora_channel::resolve_psk(sel_snap, active_psk, &active_psk_bytes, &try_default_psk);
-    if (sel_snap.psk_mode == orcsdr::lora_channel::PskMode::default_aq &&
-        lora_authorized_key_loaded &&
-        (lora_authorized_key_bytes == 16 || lora_authorized_key_bytes == 32)) {
-      memcpy(active_psk, lora_authorized_key, lora_authorized_key_bytes);
-      active_psk_bytes = lora_authorized_key_bytes;
-      try_default_psk = true;
+    const char* fallback_name = orcsdr::lora_channel::effective_channel_name(sel_snap);
+    orcsdr::lora_channels::ResolvedChannel resolved[orcsdr::lora_channels::kMaxChannels]{};
+    const size_t resolved_n =
+        orcsdr::lora_channels::resolve_all(ch_table, fallback_name, resolved);
+    orcsdr::lora_native::ChannelKey channel_keys[orcsdr::lora_native::kMaxChannelKeys]{};
+    for (size_t k = 0; k < resolved_n; ++k) {
+      channel_keys[k].index = resolved[k].index;
+      channel_keys[k].hash = resolved[k].hash;
+      channel_keys[k].key_len = resolved[k].key_len;
+      if (resolved[k].key_len > 0)
+        memcpy(channel_keys[k].key, resolved[k].key, resolved[k].key_len);
     }
+    const uint8_t* legacy_key =
+        (lora_authorized_key_loaded &&
+         (lora_authorized_key_bytes == 16 || lora_authorized_key_bytes == 32))
+            ? lora_authorized_key
+            : nullptr;
+    const size_t legacy_key_bytes = legacy_key != nullptr ? lora_authorized_key_bytes : 0;
     const orcsdr::lora_native::Config config{
-        active_psk_bytes != 0 ? active_psk : nullptr,
-        active_psk_bytes,
+        legacy_key,
+        legacy_key_bytes,
+        resolved_n > 0 ? channel_keys : nullptr,
+        resolved_n,
         candidate_samples,
         !work.automatic && work.sequence != 0,
         static_cast<orcsdr::lora_native::LdroMode>(lora_ldro_mode.load(std::memory_order_relaxed)),
         lora_preamble_length.load(std::memory_order_relaxed),
         lora_sync_word.load(std::memory_order_relaxed),
         lora_dongle_ppm.load(std::memory_order_relaxed),
-        try_default_psk};
+        false};
     const uint32_t queue_millis = millis() - work.queued_ms;
     if (!work.automatic && work.sequence != 0) log_lora_memory("replay_before");
     size_t count = 0;
@@ -6806,6 +6921,8 @@ void lora_native_decode_task(void*) {
       packet.cfo_tenths_hz = decoded[i].cfo_tenths_hz;
       packet.hops = decoded[i].hops;
       packet.battery_percent = decoded[i].battery_percent;
+      packet.channel_index = decoded[i].channel_index;
+      packet.channel_hash = decoded[i].channel_hash;
       packet.port = decoded[i].port;
       packet.encrypted = decoded[i].encrypted;
       strlcpy(packet.short_name, decoded[i].short_name, sizeof(packet.short_name));
@@ -12637,11 +12754,17 @@ orcsdr::lora::Snapshot lora_dashboard_snapshot() {
     event.signal_tenths = packet.signal_tenths;
     event.snr_tenths = packet.snr_tenths;
     event.port = packet.port;
+    event.hops = packet.hops;
+    event.channel_index = packet.channel_index;
+    event.channel_hash = packet.channel_hash;
     event.encrypted = packet.encrypted;
     event.verified = packet.sender != 0;
     strlcpy(event.text, packet.text, sizeof(event.text));
   }
   portEXIT_CRITICAL(&lora_message_mux);
+  snapshot.active_channel_count = static_cast<uint8_t>(orcsdr::lora_channels::enabled_count());
+  snapshot.messages_revision = orcsdr::lora_messages::revision();
+  snapshot.channels_revision = lora_channels_revision.load(std::memory_order_acquire);
   snapshot.selected_node = std::min<uint8_t>(lora_selected_node,
       snapshot.node_count == 0 ? 0 : static_cast<uint8_t>(snapshot.node_count - 1));
   snapshot.revision = snapshot.decoded_frames;
@@ -12815,12 +12938,16 @@ void handle_lora_dashboard_action(const orcsdr::lora::Action& action) {
       portENTER_CRITICAL(&lora_message_mux);
       for (auto& packet : lora_display_packets) packet = {};
       portEXIT_CRITICAL(&lora_message_mux);
+      orcsdr::lora_messages::clear_traffic();
       break;
     case ActionKind::export_log:
       (void)export_lora_log_snapshot();
       break;
     case ActionKind::open_channels:
       orcsdr::lora::open_channel_picker();
+      break;
+    case ActionKind::open_mesh_channels:
+      orcsdr::lora::open_mesh_channels();
       break;
     case ActionKind::region_previous:
       select_lora_channel(
@@ -12990,8 +13117,11 @@ void handle_lora_dashboard_action(const orcsdr::lora::Action& action) {
         apply_and_retune_lora(false);
       break;
     case ActionKind::set_channel_name:
-      if (orcsdr::lora_channel::set_channel_name(orcsdr::lora::pending_text(), preferences))
+      if (orcsdr::lora_channel::set_channel_name(orcsdr::lora::pending_text(), preferences)) {
+        sync_mesh_channels_primary_from_selection();
+        commit_mesh_channels_change(false);
         apply_and_retune_lora(false);
+      }
       break;
     case ActionKind::set_psk_text: {
       orcsdr::lora_channel::PskMode mode{};
@@ -13002,7 +13132,8 @@ void handle_lora_dashboard_action(const orcsdr::lora::Action& action) {
           (void)orcsdr::lora_channel::set_psk_custom(key, klen, preferences);
         else
           (void)orcsdr::lora_channel::set_psk_simple(mode, sid, preferences);
-        apply_lora_channel_selection();
+        sync_mesh_channels_primary_from_selection();
+        commit_mesh_channels_change(false);
       }
       break;
     }
@@ -13020,9 +13151,58 @@ void handle_lora_dashboard_action(const orcsdr::lora::Action& action) {
         (void)orcsdr::lora_channel::set_psk_simple(
             orcsdr::lora_channel::PskMode::default_aq, 1, preferences);
       }
-      apply_lora_channel_selection();
+      sync_mesh_channels_primary_from_selection();
+      commit_mesh_channels_change(false);
       break;
     }
+    case ActionKind::mesh_channel_add: {
+      if (action.value > 0 && action.value < orcsdr::lora_channels::kMaxChannels) {
+        char def_name[16]{};
+        const char* entered = orcsdr::lora::pending_text();
+        if (entered == nullptr || entered[0] == '\0') {
+          snprintf(def_name, sizeof(def_name), "Ch%u", static_cast<unsigned>(action.value));
+          entered = def_name;
+        }
+        if (orcsdr::lora_channels::add_secondary(action.value, entered, "AQ==", &preferences)) {
+          commit_mesh_channels_change(false);
+        }
+      }
+      break;
+    }
+    case ActionKind::mesh_channel_set_name:
+      if (action.value < orcsdr::lora_channels::kMaxChannels &&
+          orcsdr::lora_channels::set_channel_name(action.value, orcsdr::lora::pending_text(),
+                                                  &preferences)) {
+        commit_mesh_channels_change(action.value == 0);
+      }
+      break;
+    case ActionKind::mesh_channel_set_psk:
+      if (action.value < orcsdr::lora_channels::kMaxChannels &&
+          orcsdr::lora_channels::set_channel_psk(action.value, orcsdr::lora::pending_text(),
+                                                 &preferences)) {
+        commit_mesh_channels_change(action.value == 0);
+      }
+      break;
+    case ActionKind::mesh_channel_cycle_psk:
+      if (action.value < orcsdr::lora_channels::kMaxChannels &&
+          orcsdr::lora_channels::cycle_channel_psk_quick(action.value, &preferences)) {
+        commit_mesh_channels_change(action.value == 0);
+      }
+      break;
+    case ActionKind::mesh_channel_delete:
+      if (action.value > 0 && action.value < orcsdr::lora_channels::kMaxChannels &&
+          orcsdr::lora_channels::delete_secondary(action.value, &preferences)) {
+        commit_mesh_channels_change(false);
+      }
+      break;
+    case ActionKind::mesh_channel_reload_sd:
+      (void)load_lora_channels_config(true);
+      break;
+    case ActionKind::clear_channel_messages:
+      if (action.value < orcsdr::lora_channels::kMaxChannels) {
+        orcsdr::lora_messages::clear_channel(static_cast<uint8_t>(action.value));
+      }
+      break;
     case ActionKind::adjust_dongle_ppm: {
       const int32_t delta = static_cast<int32_t>(action.value);
       const int next = std::clamp<int>(
@@ -17170,7 +17350,23 @@ void lora_store_packet(const LoraDisplayPacket& input) {
     }
     lora_node_positions[0] = node;
   }
+  char resolved_sender[32]{};
+  if (packet.sender != 0) {
+    if (const auto* hist_node = lora_history.find(packet.sender)) {
+      strlcpy(resolved_sender,
+              hist_node->short_name[0] ? hist_node->short_name : hist_node->long_name,
+              sizeof(resolved_sender));
+    }
+    if (resolved_sender[0] == '\0' && lora_node_positions[0].node == packet.sender) {
+      strlcpy(resolved_sender, lora_node_positions[0].name, sizeof(resolved_sender));
+    }
+  }
   portEXIT_CRITICAL(&lora_message_mux);
+  orcsdr::lora_messages::observe_traffic(packet);
+  if (packet.port == 1 && packet.channel_index < orcsdr::lora_channels::kMaxChannels &&
+      packet.text[0] != '\0') {
+    (void)orcsdr::lora_messages::observe(packet, resolved_sender, true);
+  }
   enqueue_lora_sd_log(packet);
   lora_messages.fetch_add(1, std::memory_order_relaxed);
   bump_rtl_ui();
@@ -17385,6 +17581,7 @@ __attribute__((noinline)) void load_state() {  // 576-byte frame; kept out of se
     Serial.printf("RTL_LORA_PLAN_LOAD region=%s slot=%u frequency_hz=%u\n",
                   lora_region_name, selected.slot, selected.frequency_hz);
   }
+  (void)load_lora_channels_config(false);
   const auto stored_location = orcsdr::location_store::load(preferences);
   adsb_settings.location_configured = stored_location.configured;
   adsb_settings.latitude_e7 = stored_location.latitude;
@@ -19979,6 +20176,7 @@ constexpr UiDocScreen kUiDocScreens[] = {
     {"adsb.target", "live"},
     {"adsb.stats", "live"},
     {"lora.overview", "live,demo"},
+    {"lora.messages", "live,demo"},
     {"lora.nodes", "live,demo"},
     {"lora.traffic", "live,demo"},
     {"lora.map", "live,demo"},
@@ -21470,6 +21668,22 @@ size_t recent_packets(orcsdr::lora_diag::RecentPacket* out, size_t capacity) {
   }
   return count;
 }
+
+bool set_mesh_channel(uint8_t index, const char* name, const char* psk) {
+  if (index >= orcsdr::lora_channels::kMaxChannels) return false;
+  if (!orcsdr::lora_channels::set_channel(index, name, psk, &preferences)) return false;
+  commit_mesh_channels_change(index == 0);
+  return true;
+}
+
+bool delete_mesh_channel(uint8_t index) {
+  if (index == 0 || index >= orcsdr::lora_channels::kMaxChannels) return false;
+  if (!orcsdr::lora_channels::delete_secondary(index, &preferences)) return false;
+  commit_mesh_channels_change(false);
+  return true;
+}
+
+bool reload_mesh_channels() { return load_lora_channels_config(true); }
 }  // namespace lora_diag_adapter
 
 // Adapter between the LoRa clipping guard and the receiver.
@@ -21511,12 +21725,13 @@ void lora_gain_guard_release() { orcsdr::lora_gain_guard::release(kLoraGainHooks
 void lora_gain_guard_note_user_change() { orcsdr::lora_gain_guard::note_user_gain_change(); }
 
 const orcsdr::lora_diag::Hooks kLoraDiagHooks{
-    lora_diag_adapter::write_line,      lora_diag_adapter::detector_state,
-    lora_diag_adapter::counters,        lora_diag_adapter::reset_counters,
-    lora_diag_adapter::request_relearn, lora_diag_adapter::set_preamble_mode,
-    lora_diag_adapter::select_channel,  lora_diag_adapter::recent_packets,
-    lora_diag_adapter::select_preset,   lora_diag_adapter::set_ppm,
-    lora_diag_adapter::set_manual};
+    lora_diag_adapter::write_line,          lora_diag_adapter::detector_state,
+    lora_diag_adapter::counters,            lora_diag_adapter::reset_counters,
+    lora_diag_adapter::request_relearn,     lora_diag_adapter::set_preamble_mode,
+    lora_diag_adapter::select_channel,      lora_diag_adapter::recent_packets,
+    lora_diag_adapter::select_preset,       lora_diag_adapter::set_ppm,
+    lora_diag_adapter::set_manual,          lora_diag_adapter::set_mesh_channel,
+    lora_diag_adapter::delete_mesh_channel, lora_diag_adapter::reload_mesh_channels};
 
 // RTL_HELP lives in serial_help.cpp. The dispatcher calls it where its route used to be;
 // tools/serial_command_routes.py follows the call and checks the routing is unchanged.
@@ -24737,6 +24952,21 @@ void loop() {
                     static_cast<unsigned>(config.preset_count));
     } else {
       Serial.printf("RTL_FM_CONFIG_ERROR detail=\"%s\"\n", error);
+    }
+  }
+  if (orcsdr::lora_channels::Table ch_table{}; lora_channels_pending.take(millis(), ch_table)) {
+    char error[64]{};
+    const bool saved = ensure_tab5_sd() && g_sd_fs != nullptr &&
+                       orcsdr::lora_channels::save_file(*g_sd_fs, ch_table, error, sizeof(error));
+    lora_channels_pending.done(saved, millis());
+    if (saved) {
+      orcsdr::lora_channels::set_sd_synced(true);
+      lora_channels_revision.fetch_add(1, std::memory_order_release);
+      Serial.printf("RTL_LORA_CHANNELS_SAVE count=%u path=%s\n",
+                    static_cast<unsigned>(orcsdr::lora_channels::enabled_count()),
+                    orcsdr::lora_channels::kConfigPath);
+    } else {
+      Serial.printf("RTL_LORA_CHANNELS_SAVE_ERROR detail=\"%s\"\n", error);
     }
   }
   if (p25_config_save_pending.exchange(false, std::memory_order_acq_rel)) {

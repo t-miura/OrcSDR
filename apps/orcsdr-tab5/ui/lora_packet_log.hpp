@@ -22,6 +22,8 @@ struct Record {
   uint16_t port = 0;
   uint8_t hops = UINT8_MAX;
   uint8_t battery_percent = UINT8_MAX;
+  uint8_t channel_index = UINT8_MAX;  // 0..7 matched Meshtastic channel slot; UINT8_MAX = unmatched
+  uint8_t channel_hash = 0;
   uint32_t frequency_hz = 0;
   bool encrypted = false;
   bool from_host = false;  // authenticated host injection, not RF identity evidence

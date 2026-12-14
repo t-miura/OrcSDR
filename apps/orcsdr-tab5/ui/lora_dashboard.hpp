@@ -9,7 +9,7 @@ constexpr size_t kNodeCapacity = 16;
 constexpr size_t kEventCapacity = 16;
 constexpr size_t kSurveyResultCapacity = 3;
 
-enum class View : uint8_t { overview, nodes, traffic, map, rf_health, count };
+enum class View : uint8_t { overview, messages, nodes, traffic, map, rf_health, count };
 
 struct Node {
   uint32_t id = 0;
@@ -37,6 +37,9 @@ struct Event {
   int16_t signal_tenths = INT16_MAX;
   int16_t snr_tenths = INT16_MAX;
   uint16_t port = 0;
+  uint8_t hops = UINT8_MAX;
+  uint8_t channel_index = UINT8_MAX;
+  uint8_t channel_hash = 0;
   bool encrypted = false;
   bool verified = false;
   char text[112]{};
@@ -109,6 +112,9 @@ struct Snapshot {
   uint8_t event_count = 0;
   uint8_t selected_node = 0;
   uint8_t survey_result_count = 0;
+  uint8_t active_channel_count = 1;
+  uint32_t messages_revision = 0;
+  uint32_t channels_revision = 0;
 };
 
 enum class ActionKind : uint8_t {
@@ -162,6 +168,14 @@ enum class ActionKind : uint8_t {
   adjust_dongle_ppm,
   reset_dongle_ppm,
   auto_calibrate_ppm,
+  open_mesh_channels,
+  mesh_channel_add,
+  mesh_channel_set_name,
+  mesh_channel_set_psk,
+  mesh_channel_cycle_psk,
+  mesh_channel_delete,
+  mesh_channel_reload_sd,
+  clear_channel_messages,
   open_settings,
   exit_home,
 };
@@ -180,6 +194,7 @@ Action handle_touch(int32_t x, int32_t y);
 bool active();
 bool spectrum_active();
 void open_channel_picker();
+void open_mesh_channels();
 const char* pending_text();
 View view();
 void show_documentation_view(View view, const Snapshot& snapshot);

@@ -301,10 +301,25 @@ bool skip_field(const uint8_t* data, size_t size, size_t* offset, uint8_t wire) 
 
 void copy_text(char* output, size_t output_size, const uint8_t* input, size_t input_size) {
   if (output == nullptr || output_size == 0) return;
-  const size_t count = std::min(input_size, output_size - 1);
+  size_t count = std::min(input_size, output_size - 1);
   for (size_t i = 0; i < count; ++i) {
     const uint8_t value = input[i];
     output[i] = value >= 0x20 && value != 0x7f ? static_cast<char>(value) : ' ';
+  }
+  // Avoid splitting a multibyte UTF-8 sequence when truncated at output_size - 1.
+  if (input_size > count && count > 0) {
+    while (count > 0 && (static_cast<uint8_t>(output[count - 1]) & 0xC0u) == 0x80u) {
+      size_t start = count - 1;
+      while (start > 0 && (static_cast<uint8_t>(output[start]) & 0xC0u) == 0x80u) --start;
+      const uint8_t lead = static_cast<uint8_t>(output[start]);
+      size_t expected = 1;
+      if ((lead & 0xE0u) == 0xC0u) expected = 2;
+      else if ((lead & 0xF0u) == 0xE0u) expected = 3;
+      else if ((lead & 0xF8u) == 0xF0u) expected = 4;
+      if (count - start < expected) count = start;
+      else break;
+    }
+    if (count > 0 && static_cast<uint8_t>(output[count - 1]) >= 0xC0u) --count;
   }
   output[count] = '\0';
 }
@@ -1203,33 +1218,79 @@ bool decode_mesh(const uint8_t* data, size_t size, const Config& config, Packet*
                      ? static_cast<uint8_t>(packet->hop_start - packet->hop_limit)
                      : UINT8_MAX;
   packet->channel_hash = data[13];
+  packet->channel_index = UINT8_MAX;
   const uint8_t* encrypted = data + 16;
   const size_t encrypted_size = size - 16;
   uint8_t plain[kMaxBytes]{};
   const uint8_t* payload = nullptr;
   size_t payload_size = 0;
   uint16_t port = 0;
-  if (parse_data(encrypted, encrypted_size, &port, &payload, &payload_size)) {
-    packet->encrypted = false;
-  } else {
-    const uint8_t* keys[2] = {config.authorized_psk,
-                              config.try_default_psk ? kDefaultPsk : nullptr};
-    const size_t key_sizes[2] = {config.authorized_psk_bytes,
-                                 config.try_default_psk ? sizeof(kDefaultPsk) : 0};
+
+  // Strict Meshtastic multi-channel mode (matches Router::perhapsDecode + Channels::decryptForHash):
+  // only attempt channels whose 8-bit hash matches packet->channel_hash, never brute-forcing AQ==.
+  if (config.channel_keys != nullptr && config.channel_key_count > 0) {
     bool decoded = false;
-    for (size_t key = 0; key < std::size(keys); ++key) {
-      if (keys[key] == nullptr || (key_sizes[key] != 16 && key_sizes[key] != 32) ||
-          !decrypt_ctr(encrypted, encrypted_size, keys[key], key_sizes[key], packet->sender,
-                       packet->packet_id, plain) ||
-          !parse_data(plain, encrypted_size, &port, &payload, &payload_size)) continue;
-      decoded = true;
+    const size_t key_count = std::min<size_t>(config.channel_key_count, kMaxChannelKeys);
+    for (size_t i = 0; i < key_count; ++i) {
+      const auto& ck = config.channel_keys[i];
+      if (ck.hash != packet->channel_hash) continue;
+      if (ck.key_len == 0) {
+        if (parse_data(encrypted, encrypted_size, &port, &payload, &payload_size) && port != 0) {
+          packet->channel_index = ck.index;
+          packet->encrypted = false;
+          decoded = true;
+          break;
+        }
+      } else if (ck.key_len == 16 || ck.key_len == 32) {
+        if (decrypt_ctr(encrypted, encrypted_size, ck.key, ck.key_len, packet->sender,
+                        packet->packet_id, plain) &&
+            parse_data(plain, encrypted_size, &port, &payload, &payload_size) && port != 0) {
+          packet->channel_index = ck.index;
+          packet->encrypted = true;
+          decoded = true;
+          break;
+        }
+      }
+    }
+    // Optional explicit legacy /orcsdr/lora.cfg authorized_receive_key (only when user provided one).
+    if (!decoded && config.authorized_psk != nullptr &&
+        (config.authorized_psk_bytes == 16 || config.authorized_psk_bytes == 32) &&
+        decrypt_ctr(encrypted, encrypted_size, config.authorized_psk, config.authorized_psk_bytes,
+                    packet->sender, packet->packet_id, plain) &&
+        parse_data(plain, encrypted_size, &port, &payload, &payload_size) && port != 0) {
       packet->encrypted = true;
-      break;
+      decoded = true;
     }
     if (!decoded) {
       packet->encrypted = true;
       copy_literal(packet->text, sizeof(packet->text), "ENCRYPTED FRAME");
       return true;
+    }
+  } else {
+    // Legacy single-key / unit-test mode when caller did not provide a channel_keys table.
+    if (parse_data(encrypted, encrypted_size, &port, &payload, &payload_size) && port != 0) {
+      packet->encrypted = false;
+    } else {
+      const uint8_t* keys[2] = {config.authorized_psk,
+                                config.try_default_psk ? kDefaultPsk : nullptr};
+      const size_t key_sizes[2] = {config.authorized_psk_bytes,
+                                   config.try_default_psk ? sizeof(kDefaultPsk) : 0};
+      bool decoded = false;
+      for (size_t key = 0; key < std::size(keys); ++key) {
+        if (keys[key] == nullptr || (key_sizes[key] != 16 && key_sizes[key] != 32) ||
+            !decrypt_ctr(encrypted, encrypted_size, keys[key], key_sizes[key], packet->sender,
+                         packet->packet_id, plain) ||
+            !parse_data(plain, encrypted_size, &port, &payload, &payload_size) || port == 0)
+          continue;
+        decoded = true;
+        packet->encrypted = true;
+        break;
+      }
+      if (!decoded) {
+        packet->encrypted = true;
+        copy_literal(packet->text, sizeof(packet->text), "ENCRYPTED FRAME");
+        return true;
+      }
     }
   }
   packet->port = port;

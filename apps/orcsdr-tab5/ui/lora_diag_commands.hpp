@@ -71,6 +71,9 @@ struct Hooks {
   bool (*set_ppm)(int16_t ppm, bool auto_cal, int16_t* out_ppm) = nullptr;
   bool (*set_manual)(uint16_t bw_code, uint8_t sf, uint8_t cr, uint32_t override_hz,
                      ChannelSelection* out) = nullptr;
+  bool (*set_mesh_channel)(uint8_t index, const char* name, const char* psk) = nullptr;
+  bool (*delete_mesh_channel)(uint8_t index) = nullptr;
+  bool (*reload_mesh_channels)() = nullptr;
 };
 
 constexpr size_t kMaxRecentPackets = 8;

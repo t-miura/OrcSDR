@@ -10,6 +10,8 @@
 #include "setup_flow.hpp"
 #include "orc_badge.hpp"
 #include "lora_channel_control.hpp"
+#include "lora_channels.hpp"
+#include "lora_message_store.hpp"
 #include "text_editor.hpp"
 #include "waterfall_style.hpp"
 
@@ -33,7 +35,8 @@ constexpr uint16_t kMuted = 0x8c71;
 constexpr uint16_t kGrid = 0x2945;
 constexpr int kHeaderH = 120;
 constexpr int kTabsY = 640;
-constexpr int kTabW = 256;
+constexpr int kTabCount = static_cast<int>(View::count);
+constexpr int kTabW = 213;  // 5 * 213 + 215 = 1280
 constexpr int kPlotX = 44;
 constexpr int kPlotY = 270;
 constexpr int kPlotW = 780;
@@ -45,21 +48,72 @@ constexpr uint32_t kSpectrumRefreshIntervalMs = 33;
 constexpr float kSpectrumRangeDb = 42.0f;
 constexpr size_t kSpectrumTraceCapacity = 256;
 constexpr size_t kTrafficRows = 5;
+constexpr size_t kMessageRows = 4;
+
+int tab_x(uint8_t index) { return static_cast<int>(index) * kTabW; }
+int tab_w(uint8_t index) { return index + 1u == static_cast<uint8_t>(View::count) ? 1280 - kTabW * (kTabCount - 1) : kTabW; }
 
 Snapshot g_snapshot{};
 View g_view = View::overview;
 bool g_active = false;
-bool g_channels_open = false;
+bool g_channels_open = false;       // LoRa Setup modal (PRESET / MANUAL)
+bool g_mesh_channels_open = false;  // Meshtastic Channels modal (0..7)
+uint8_t g_mesh_channel_selected = 0;
 uint8_t g_picker_tab = 0;  // 0 = PRESET, 1 = MANUAL
 bool g_freq_keypad_open = false;
 char g_freq_entry[24]{};
-enum class TextEditKind : uint8_t { none, channel_name, psk };
+enum class TextEditKind : uint8_t {
+  none,
+  channel_name,
+  psk,
+  mesh_ch_add,
+  mesh_ch_name,
+  mesh_ch_psk
+};
 TextEditKind g_text_edit = TextEditKind::none;
+uint8_t g_text_edit_slot = 0;
 char g_pending_text[72]{};
+
+uint8_t g_msg_channel = 0;
+size_t g_msg_offset = 0;
+bool g_local_dirty = false;
+uint32_t g_last_unread_seen = 0;
 
 struct Rect { int x, y, w, h; };
 bool hit(int32_t x, int32_t y, const Rect& r) {
   return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+// Overview bottom 5-button bar (x=24..1248, aligned with main card)
+constexpr Rect kOvScanBtn{24, 578, 234, 48};
+constexpr Rect kOvRecBtn{271, 578, 234, 48};
+constexpr Rect kOvSetupBtn{518, 578, 234, 48};
+constexpr Rect kOvChanBtn{765, 578, 234, 48};
+constexpr Rect kOvLogBtn{1012, 578, 236, 48};
+
+// Traffic scroll buttons (enlarged for reliable touch)
+constexpr Rect kTrafUpBtn{1182, 248, 52, 64};
+constexpr Rect kTrafDnBtn{1182, 534, 52, 64};
+
+// Messages screen controls
+constexpr Rect kMsgEditChBtn{216, 144, 118, 34};
+constexpr Rect kMsgLatestBtn{946, 144, 134, 38};
+constexpr Rect kMsgClearBtn{1090, 144, 146, 38};
+constexpr Rect kMsgUpBtn{1184, 198, 56, 64};
+constexpr Rect kMsgDnBtn{1184, 548, 56, 64};
+
+// Meshtastic Channels modal controls (shares kOverlay & kCloseBtn)
+constexpr Rect kMcReloadBtn{844, 136, 162, 40};
+constexpr Rect kMcAddBtn{142, 516, 360, 52};
+constexpr Rect kMcEditNameBtn{142, 516, 236, 52};
+constexpr Rect kMcEditPskBtn{392, 516, 236, 52};
+constexpr Rect kMcCyclePskBtn{642, 516, 236, 52};
+constexpr Rect kMcDeleteBtn{892, 516, 246, 52};
+
+Rect mc_slot_rect(size_t index) {
+  const int col = static_cast<int>(index / 4u);
+  const int row = static_cast<int>(index % 4u);
+  return {col == 0 ? 142 : 646, 194 + row * 78, 492, 70};
 }
 
 constexpr Rect kOverlay{120, 126, 1040, 502};
@@ -130,6 +184,7 @@ bool g_header_running = false;
 bool g_header_wifi = false;
 bool g_header_decoder = false;
 bool g_header_key = false;
+uint8_t g_header_channels = 0;
 uint32_t g_last_dynamic_ms = 0;
 uint32_t g_last_spectrum_ms = 0;
 EXT_RAM_BSS_ATTR uint16_t g_waterfall_row[kPlotW]{};  // PSRAM, as in the AM dashboard
@@ -188,24 +243,98 @@ void draw_lora_channel_markers() {
   M5.Display.drawFastVLine(center, kPlotY + 1, kPlotH - 2, kGreen);
 }
 
+Event event_from_record(const lora_log::Record& r) {
+  Event e{};
+  e.sender = r.sender;
+  e.destination = r.destination;
+  e.packet_id = r.packet_id;
+  e.received_ms = r.received_ms;
+  e.received_utc = r.received_utc;
+  e.latitude_e7 = r.latitude_e7;
+  e.longitude_e7 = r.longitude_e7;
+  e.signal_tenths = r.signal_tenths;
+  e.snr_tenths = r.snr_tenths;
+  e.port = r.port;
+  e.hops = r.hops;
+  e.channel_index = r.channel_index;
+  e.channel_hash = r.channel_hash;
+  e.encrypted = r.encrypted;
+  e.verified = r.port != 0;
+  strlcpy(e.text, r.text, sizeof(e.text));
+  return e;
+}
+
 size_t visible_event_count() {
+  const size_t ring_n = lora_messages::traffic_count();
+  if (ring_n > 0) {
+    size_t count = 0;
+    lora_log::Record r{};
+    for (size_t i = 0; i < ring_n; ++i) {
+      if (!lora_messages::traffic_get_newest(i, &r)) break;
+      const Event e = event_from_record(r);
+      if (g_traffic_filter == 0 || supported_event(e)) ++count;
+    }
+    return count;
+  }
   size_t count = 0;
   for (size_t i = 0; i < g_snapshot.event_count; ++i)
     if (g_traffic_filter == 0 || supported_event(g_snapshot.events[i])) ++count;
   return count;
 }
 
-const Event* visible_event_at(size_t row) {
+bool visible_event_at(size_t row, Event* out) {
+  if (out == nullptr) return false;
+  const size_t ring_n = lora_messages::traffic_count();
+  if (ring_n > 0) {
+    lora_log::Record r{};
+    for (size_t i = 0, visible = 0; i < ring_n; ++i) {
+      if (!lora_messages::traffic_get_newest(i, &r)) break;
+      const Event e = event_from_record(r);
+      if (g_traffic_filter != 0 && !supported_event(e)) continue;
+      if (visible++ == row) {
+        *out = e;
+        return true;
+      }
+    }
+    return false;
+  }
   for (size_t i = 0, visible = 0; i < g_snapshot.event_count; ++i) {
     if (g_traffic_filter != 0 && !supported_event(g_snapshot.events[i])) continue;
-    if (visible++ == row) return &g_snapshot.events[i];
+    if (visible++ == row) {
+      *out = g_snapshot.events[i];
+      return true;
+    }
   }
-  return nullptr;
+  return false;
 }
 
 size_t traffic_max_offset() {
   const size_t count = visible_event_count();
   return count > kTrafficRows ? count - kTrafficRows : 0;
+}
+
+size_t message_max_offset(uint8_t channel_index) {
+  const size_t count = lora_messages::count(channel_index);
+  return count > kMessageRows ? count - kMessageRows : 0;
+}
+
+const char* primary_fallback_channel_name() {
+  if (g_snapshot.use_preset) {
+    return lora_channel::preset_info(g_snapshot.preset_index).display_name;
+  }
+  return "Custom";
+}
+
+size_t collect_enabled_channels(uint8_t out_indices[lora_channels::kMaxChannels]) {
+  const auto tbl = lora_channels::snapshot();
+  size_t n = 0;
+  for (size_t i = 0; i < lora_channels::kMaxChannels; ++i) {
+    if (tbl.channels[i].role != lora_channels::Role::disabled) {
+      out_indices[n++] = static_cast<uint8_t>(i);
+    }
+  }
+  if (n == 0) out_indices[n++] = 0;
+  return n;
 }
 
 const Node* visible_node_at(size_t row, size_t* snapshot_index = nullptr) {
@@ -254,6 +383,129 @@ void text(const char* value, int x, int y, uint16_t color = TFT_WHITE, int size 
   M5.Display.setTextSize(size);
   M5.Display.setTextColor(color);
   M5.Display.drawString(value, x, y);
+}
+
+bool has_non_ascii(const char* s) {
+  if (s == nullptr) return false;
+  for (; *s != '\0'; ++s) {
+    if (static_cast<unsigned char>(*s) >= 0x80u) return true;
+  }
+  return false;
+}
+
+size_t utf8_char_bytes(const char* s) {
+  const unsigned char c = static_cast<unsigned char>(*s);
+  if (c == 0) return 0;
+  if (c < 0x80u) return 1;
+  if ((c & 0xE0u) == 0xC0u) return (s[1] != '\0') ? 2 : 1;
+  if ((c & 0xF0u) == 0xE0u) return (s[1] != '\0' && s[2] != '\0') ? 3 : 1;
+  if ((c & 0xF8u) == 0xF0u) return (s[1] != '\0' && s[2] != '\0' && s[3] != '\0') ? 4 : 1;
+  return 1;
+}
+
+void text_utf8(const char* value, int x, int y, uint16_t color = TFT_WHITE, float scale = 1.0f,
+               textdatum_t datum = middle_left) {
+  if (value == nullptr || value[0] == '\0') return;
+  M5.Display.setFont(&fonts::efontJA_16);
+  M5.Display.setTextDatum(datum);
+  M5.Display.setTextSize(scale, scale);
+  M5.Display.setTextColor(color);
+  M5.Display.drawString(value, x, y);
+  M5.Display.setFont(nullptr);
+}
+
+// Wraps UTF-8 text cleanly on codepoint boundaries using actual efontJA_16 pixel width.
+size_t wrap_utf8_lines(const char* input, int max_px, float scale, char out_lines[][116],
+                       size_t max_lines) {
+  if (input == nullptr || input[0] == '\0' || max_lines == 0) return 0;
+  M5.Display.setFont(&fonts::efontJA_16);
+  M5.Display.setTextSize(scale, scale);
+  size_t line_count = 0;
+  const char* p = input;
+  while (*p != '\0' && line_count < max_lines) {
+    while (*p == ' ') ++p;
+    if (*p == '\0') break;
+    char candidate[116]{};
+    size_t len = 0;
+    size_t last_space_len = 0;
+    const char* cur = p;
+    bool overflow = false;
+    while (*cur != '\0') {
+      const size_t step = utf8_char_bytes(cur);
+      if (len + step >= sizeof(candidate) - 4) {
+        overflow = true;
+        break;
+      }
+      std::memcpy(candidate + len, cur, step);
+      candidate[len + step] = '\0';
+      if (M5.Display.textWidth(candidate) > max_px) {
+        candidate[len] = '\0';
+        overflow = true;
+        break;
+      }
+      if (step == 1 && *cur == ' ') last_space_len = len;
+      len += step;
+      cur += step;
+    }
+    if (len == 0) {
+      // Single glyph wider than max_px: force progress by 1 UTF-8 codepoint.
+      const size_t step = utf8_char_bytes(cur);
+      std::memcpy(candidate, cur, std::min<size_t>(step, sizeof(candidate) - 1));
+      len = std::min<size_t>(step, sizeof(candidate) - 1);
+      candidate[len] = '\0';
+      cur += step;
+    } else if (overflow && line_count + 1 < max_lines && last_space_len > len / 2) {
+      len = last_space_len;
+      candidate[len] = '\0';
+      cur = p + len;
+    } else if (overflow && line_count + 1 == max_lines) {
+      // Ellipsize final overflowing line safely on UTF-8 codepoint boundary.
+      while (len > 0) {
+        char with_dots[116]{};
+        std::memcpy(with_dots, candidate, len);
+        std::memcpy(with_dots + len, "...", 4);
+        if (M5.Display.textWidth(with_dots) <= max_px) {
+          std::memcpy(candidate, with_dots, len + 4);
+          break;
+        }
+        // Step back one UTF-8 character.
+        --len;
+        while (len > 0 && (static_cast<unsigned char>(candidate[len]) & 0xC0u) == 0x80u) --len;
+      }
+    }
+    std::snprintf(out_lines[line_count], 116, "%s", candidate);
+    ++line_count;
+    p = cur;
+  }
+  M5.Display.setFont(nullptr);
+  return line_count;
+}
+
+void truncate_utf8_px(const char* input, int max_px, float scale, char* out, size_t out_size) {
+  if (out == nullptr || out_size == 0) return;
+  out[0] = '\0';
+  if (input == nullptr || input[0] == '\0') return;
+  M5.Display.setFont(&fonts::efontJA_16);
+  M5.Display.setTextSize(scale, scale);
+  if (M5.Display.textWidth(input) <= max_px) {
+    strlcpy(out, input, out_size);
+    M5.Display.setFont(nullptr);
+    return;
+  }
+  size_t len = 0;
+  const char* p = input;
+  while (*p != '\0') {
+    const size_t step = utf8_char_bytes(p);
+    if (len + step + 4 >= out_size) break;
+    std::memcpy(out + len, p, step);
+    std::memcpy(out + len + step, "...", 4);
+    if (M5.Display.textWidth(out) > max_px) break;
+    len += step;
+    p += step;
+  }
+  if (len + 4 <= out_size) std::memcpy(out + len, "...", 4);
+  else out[len] = '\0';
+  M5.Display.setFont(nullptr);
 }
 
 void card(int x, int y, int w, int h, uint16_t border = kCyan) {
@@ -309,6 +561,7 @@ void draw_header() {
   g_header_wifi = g_snapshot.wifi_connected;
   g_header_decoder = g_snapshot.native_decoder_ready;
   g_header_key = g_snapshot.key_loaded;
+  g_header_channels = g_snapshot.active_channel_count;
   M5.Display.fillRect(0, 0, 1280, kHeaderH, kBg);
   M5.Display.drawFastHLine(8, kHeaderH - 1, 1264, kCyan);
   audio_header::draw_brand("M5STACK TAB5");
@@ -319,12 +572,14 @@ void draw_header() {
   M5.Display.drawFastVLine(852, 20, 80, kCyan);
   text(g_snapshot.wifi_connected ? "WI-FI ONLINE" : "WI-FI OFFLINE", 885, 44,
        g_snapshot.wifi_connected ? kGreen : kMuted, 1, middle_left);
-  text(g_snapshot.running ? "RX ONLY" : "RX STOPPED", 885, 73,
+  text(g_snapshot.running ? "RX ACTIVE" : "RX STOPPED", 885, 73,
        g_snapshot.running ? kGreen : kMuted, 2, middle_left);
   text(g_snapshot.native_decoder_ready ? "DECODE" : "PHY PENDING", 1050, 44,
        g_snapshot.native_decoder_ready ? kGreen : kYellow, 1, middle_left);
-  text(g_snapshot.key_loaded ? "KEY LOADED" : "PUBLIC ONLY", 1050, 73,
-       g_snapshot.key_loaded ? kGreen : kMuted, 1, middle_left);
+  char ch_badge[20];
+  snprintf(ch_badge, sizeof(ch_badge), "%u CH ACTIVE",
+           static_cast<unsigned>(std::max<uint8_t>(1, g_snapshot.active_channel_count)));
+  text(ch_badge, 1050, 73, g_snapshot.active_channel_count > 1 ? kGreen : kCyan, 1, middle_left);
   audio_header::draw_home_button();
   audio_header::draw_battery(M5.Power.getBatteryLevel());
   audio_header::draw_mute_button(g_snapshot.sound_enabled);
@@ -334,45 +589,63 @@ void draw_header() {
 
 void draw_tab_icon(View view, int cx, int cy, uint16_t color) {
   if (view == View::overview) {
-    M5.Display.drawFastHLine(cx - 24, cy + 8, 48, color);
-    M5.Display.drawLine(cx - 24, cy + 8, cx, cy - 18, color);
-    M5.Display.drawLine(cx, cy - 18, cx + 24, cy + 8, color);
-    M5.Display.drawFastVLine(cx - 8, cy + 8, 18, color);
+    M5.Display.drawFastHLine(cx - 16, cy + 5, 32, color);
+    M5.Display.drawLine(cx - 16, cy + 5, cx, cy - 13, color);
+    M5.Display.drawLine(cx, cy - 13, cx + 16, cy + 5, color);
+    M5.Display.drawFastVLine(cx - 5, cy + 5, 12, color);
+  } else if (view == View::messages) {
+    // Speech bubble icon
+    M5.Display.drawRoundRect(cx - 16, cy - 12, 32, 22, 5, color);
+    M5.Display.drawLine(cx - 7, cy + 10, cx - 12, cy + 17, color);
+    M5.Display.drawLine(cx - 12, cy + 17, cx, cy + 10, color);
+    M5.Display.drawFastHLine(cx - 10, cy - 4, 20, color);
+    M5.Display.drawFastHLine(cx - 10, cy + 2, 14, color);
   } else if (view == View::nodes) {
-    M5.Display.drawCircle(cx, cy - 12, 7, color);
-    M5.Display.drawCircle(cx - 18, cy + 15, 6, color);
-    M5.Display.drawCircle(cx + 18, cy + 15, 6, color);
-    M5.Display.drawLine(cx, cy - 5, cx - 18, cy + 9, color);
-    M5.Display.drawLine(cx, cy - 5, cx + 18, cy + 9, color);
+    M5.Display.drawCircle(cx, cy - 10, 5, color);
+    M5.Display.drawCircle(cx - 13, cy + 11, 5, color);
+    M5.Display.drawCircle(cx + 13, cy + 11, 5, color);
+    M5.Display.drawLine(cx, cy - 5, cx - 12, cy + 6, color);
+    M5.Display.drawLine(cx, cy - 5, cx + 12, cy + 6, color);
   } else if (view == View::traffic) {
-    const int16_t xs[] = {-25, -17, -10, -2, 5, 13, 20, 26};
-    const int16_t ys[] = {0, 0, -16, 17, -22, 10, 0, 0};
+    const int16_t xs[] = {-17, -11, -6, -1, 4, 9, 13, 17};
+    const int16_t ys[] = {0, 0, -12, 13, -16, 8, 0, 0};
     for (int i = 1; i < 8; ++i)
       M5.Display.drawLine(cx + xs[i - 1], cy + ys[i - 1], cx + xs[i], cy + ys[i], color);
   } else if (view == View::map) {
-    M5.Display.drawCircle(cx, cy, 20, color);
-    M5.Display.drawCircle(cx, cy, 5, color);
-    M5.Display.drawLine(cx, cy + 20, cx - 18, cy + 33, color);
-    M5.Display.drawLine(cx, cy + 20, cx + 18, cy + 33, color);
+    M5.Display.drawCircle(cx, cy - 3, 13, color);
+    M5.Display.drawCircle(cx, cy - 3, 4, color);
+    M5.Display.drawLine(cx, cy + 10, cx - 11, cy + 19, color);
+    M5.Display.drawLine(cx, cy + 10, cx + 11, cy + 19, color);
   } else {
-    const int16_t xs[] = {-27, -18, -10, -2, 5, 12, 20, 28};
-    const int16_t ys[] = {0, 0, -19, 19, -24, 13, 0, 0};
+    const int16_t xs[] = {-18, -12, -6, -1, 4, 9, 13, 18};
+    const int16_t ys[] = {0, 0, -14, 14, -17, 10, 0, 0};
     for (int i = 1; i < 8; ++i)
       M5.Display.drawLine(cx + xs[i - 1], cy + ys[i - 1], cx + xs[i], cy + ys[i], color);
   }
 }
 
 void draw_tabs() {
-  static constexpr const char* names[] = {"OVERVIEW", "NODES", "TRAFFIC", "MAP", "RF HEALTH"};
+  static constexpr const char* names[] = {"OVERVIEW", "MESSAGES", "NODES", "TRAFFIC", "MAP",
+                                          "RF HEALTH"};
+  const uint32_t unread_total = lora_messages::total_unread();
+  g_last_unread_seen = unread_total;
   for (uint8_t i = 0; i < static_cast<uint8_t>(View::count); ++i) {
-    const int x = i * kTabW;
+    const int x = tab_x(i);
+    const int w = tab_w(i);
     const bool selected = i == static_cast<uint8_t>(g_view);
-    M5.Display.fillRect(x, kTabsY, kTabW, 80, selected ? 0x0a43 : kPanel);
-    M5.Display.drawRect(x, kTabsY, kTabW, 80, selected ? kGreen : kGrid);
-    draw_tab_icon(static_cast<View>(i), x + 50, kTabsY + 38,
+    M5.Display.fillRect(x, kTabsY, w, 80, selected ? 0x0a43 : kPanel);
+    M5.Display.drawRect(x, kTabsY, w, 80, selected ? kGreen : kGrid);
+    draw_tab_icon(static_cast<View>(i), x + 30, kTabsY + 40,
                   selected ? (i == 0 ? kGreen : kCyan) : TFT_WHITE);
-    text(names[i], x + 91, kTabsY + 40, selected ? (i == 0 ? kGreen : kCyan) : TFT_WHITE,
+    text(names[i], x + 56, kTabsY + 40, selected ? (i == 0 ? kGreen : kCyan) : TFT_WHITE,
          2, middle_left);
+    if (i == static_cast<uint8_t>(View::messages) && unread_total > 0) {
+      char badge[12];
+      if (unread_total > 99) strlcpy(badge, "99+", sizeof(badge));
+      else snprintf(badge, sizeof(badge), "%lu", static_cast<unsigned long>(unread_total));
+      M5.Display.fillRoundRect(x + w - 44, kTabsY + 10, 36, 22, 8, kGreen);
+      text(badge, x + w - 26, kTabsY + 21, TFT_BLACK, 1);
+    }
   }
 }
 
@@ -448,12 +721,8 @@ void draw_plot_static() {
            g_snapshot.profile[0] ? g_snapshot.profile : "LongFast",
            g_snapshot.sf, bw_text, g_snapshot.cr);
   text(value, 240, 198, g_snapshot.use_preset ? kGreen : kYellow, 2, middle_left);
-  if (g_snapshot.dongle_ppm != 0) {
-    snprintf(value, sizeof(value), "PPM %+d", static_cast<int>(g_snapshot.dongle_ppm));
-    text(value, 1020, 164, kYellow, 2, middle_left);
-  } else {
-    text("RX ONLY", 1020, 164, kGreen, 2, middle_left);
-  }
+  snprintf(value, sizeof(value), "PPM %+d", static_cast<int>(g_snapshot.dongle_ppm));
+  text(value, 1020, 164, g_snapshot.dongle_ppm != 0 ? kYellow : kGreen, 2, middle_left);
   draw_style_chips();
   const uint32_t half_span = g_snapshot.span_hz / 2u;
   const uint32_t left_hz = g_snapshot.frequency_hz > half_span
@@ -477,14 +746,27 @@ void draw_plot_static() {
                            kBg);
   card(846, 270, 382, 258);
   text("RECENT", 868, 294, kCyan, 2, middle_left);
-  button(34, 578, 250, 48, "SCAN BAND", kCyan, g_snapshot.survey_active);
-  button(300, 578, 250, 48, "RECORD IQ", kCyan);
-  button(566, 578, 250, 48, "CHANNELS", kCyan);
-  button(832, 578, 294, 48, g_snapshot.sd_logging ? "SD LOG ON" : "SD LOG OFF",
+  button(kOvScanBtn, "SCAN BAND", kCyan, g_snapshot.survey_active);
+  button(kOvRecBtn, "RECORD IQ", kCyan);
+  button(kOvSetupBtn, "LORA SETUP", kCyan);
+  button(kOvChanBtn, "CHANNELS", kGreen);
+  button(kOvLogBtn, g_snapshot.sd_logging ? "SD LOG ON" : "SD LOG OFF",
          g_snapshot.sd_logging ? kGreen : kCyan, g_snapshot.sd_logging);
 }
 
 void draw_overview_static() { draw_plot_static(); }
+
+void draw_messages_static() {
+  card(24, 136, 320, 492);
+  text("CHANNELS", 40, 161, kCyan, 2, middle_left);
+  button(kMsgEditChBtn, "EDIT CH", kGreen);
+  M5.Display.drawFastHLine(34, 182, 300, kGrid);
+
+  card(356, 136, 896, 492);
+  button(kMsgLatestBtn, "LATEST", kCyan);
+  button(kMsgClearBtn, "CLEAR CH", kCyan);
+  M5.Display.drawFastHLine(368, 188, 872, kGrid);
+}
 
 void draw_nodes_static() {
   text("RECENTLY SEEN NODES", 40, 154, kCyan, 2, middle_left);
@@ -523,13 +805,14 @@ void draw_map_static() {
 }
 
 void draw_health_static() {
-  const char* titles[] = {"FREQUENCY", "REGION", "MONITOR", "ENCRYPTED", "NODES", "MODE"};
-  const int widths[] = {230, 220, 240, 230, 180, 170};
+  // 5 cards aligned across x=24..1248 (256+10+236+10+256+10+236+10+200 = 1224 px).
+  const char* titles[] = {"FREQUENCY", "REGION", "MONITOR", "ENCRYPTED", "NODES"};
+  const int widths[] = {256, 236, 256, 236, 200};
   int x = 24;
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < 5; ++i) {
     card(x, 138, widths[i], 92);
     text(titles[i], x + widths[i] / 2, 161, kGreen, 1);
-    x += widths[i] + 8;
+    x += widths[i] + 10;
   }
   card(24, 248, 810, 310);
   text("SPECTRUM", 48, 273, kGreen, 2, middle_left);
@@ -598,12 +881,44 @@ void format_event_details(char* output, size_t output_size, const Event& event) 
            signal, snr);
 }
 
+void format_channel_tag(uint8_t ch_idx, uint8_t ch_hash, char* out, size_t out_size) {
+  if (ch_idx < lora_channels::kMaxChannels) {
+    const auto ch = lora_channels::channel_at(ch_idx);
+    const char* name = lora_channels::effective_name(ch, primary_fallback_channel_name());
+    snprintf(out, out_size, "[#%u %s]", static_cast<unsigned>(ch_idx), name);
+  } else if (ch_hash != 0) {
+    snprintf(out, out_size, "[#0x%02X]", static_cast<unsigned>(ch_hash));
+  } else {
+    out[0] = '\0';
+  }
+}
+
 void draw_event_row(const Event& event, int x, int y, int w) {
   M5.Display.fillRoundRect(x, y, w, 66, 8, kPanel);
   M5.Display.drawRoundRect(x, y, w, 66, 8, event.verified ? kGrid : kYellow);
-  char sender[48];
+  char sender[64];
   event_sender(event, sender, w >= 500 ? sizeof(sender) : 18, w >= 500);
-  text(sender, x + 16, y + 19, event.verified ? kGreen : kYellow, 2, middle_left);
+  if (w >= 500) {
+    char ch_tag[28]{};
+    format_channel_tag(event.channel_index, event.channel_hash, ch_tag, sizeof(ch_tag));
+    if (ch_tag[0]) {
+      char header_line[96]{};
+      snprintf(header_line, sizeof(header_line), "%s  %s", ch_tag, sender);
+      if (has_non_ascii(header_line))
+        text_utf8(header_line, x + 16, y + 19, event.verified ? kGreen : kYellow, 1.0f, middle_left);
+      else
+        text(header_line, x + 16, y + 19, event.verified ? kGreen : kYellow, 2, middle_left);
+    } else if (has_non_ascii(sender)) {
+      text_utf8(sender, x + 16, y + 19, event.verified ? kGreen : kYellow, 1.0f, middle_left);
+    } else {
+      text(sender, x + 16, y + 19, event.verified ? kGreen : kYellow, 2, middle_left);
+    }
+  } else {
+    if (has_non_ascii(sender))
+      text_utf8(sender, x + 16, y + 19, event.verified ? kGreen : kYellow, 1.0f, middle_left);
+    else
+      text(sender, x + 16, y + 19, event.verified ? kGreen : kYellow, 2, middle_left);
+  }
   if (g_traffic_details) {
     char details[96]{};
     format_event_details(details, sizeof(details), event);
@@ -611,11 +926,17 @@ void draw_event_row(const Event& event, int x, int y, int w) {
   } else {
     const char* message = event.text[0] ? event.text
                                         : (event.encrypted ? "ENCRYPTED FRAME" : "WAITING");
-    const size_t line_chars = std::min<size_t>(62, static_cast<size_t>((w - 32) / 18));
-    char first[66]{}, second[66]{};
-    split_message(message, line_chars, first, second);
-    if (second[0] && strlen(first) <= sizeof(first) - 4) strcat(first, "...");
-    text(first, x + 16, y + 46, TFT_WHITE, 3, middle_left);
+    if (has_non_ascii(message)) {
+      char clipped[116]{};
+      truncate_utf8_px(message, w - 36, 1.5f, clipped, sizeof(clipped));
+      text_utf8(clipped, x + 16, y + 46, TFT_WHITE, 1.5f, middle_left);
+    } else {
+      const size_t line_chars = std::min<size_t>(60, static_cast<size_t>((w - 32) / 18));
+      char first[66]{}, second[66]{};
+      split_message(message, line_chars, first, second);
+      if (second[0] && strlen(first) <= sizeof(first) - 4) strcat(first, "...");
+      text(first, x + 16, y + 46, TFT_WHITE, 3, middle_left);
+    }
   }
   char received[32];
   format_event_time(received, sizeof(received), event, millis(),
@@ -627,19 +948,29 @@ void draw_event_row(const Event& event, int x, int y, int w) {
 void draw_large_event_row(const Event& event, int x, int y, int w) {
   M5.Display.fillRoundRect(x, y, w, 94, 8, kPanel);
   M5.Display.drawRoundRect(x, y, w, 94, 8, event.verified ? kGrid : kYellow);
-  char sender[18];
+  char sender[24];
   event_sender(event, sender, sizeof(sender), false);
-  text(sender, x + 16, y + 18, event.verified ? kGreen : kYellow, 2, middle_left);
+  if (has_non_ascii(sender))
+    text_utf8(sender, x + 16, y + 18, event.verified ? kGreen : kYellow, 1.0f, middle_left);
+  else
+    text(sender, x + 16, y + 18, event.verified ? kGreen : kYellow, 2, middle_left);
   char received[32];
   format_event_time(received, sizeof(received), event, millis());
   text(received, x + w - 16, y + 18,
        event.received_utc ? kMuted : kYellow, 1, middle_right);
   const char* message = event.text[0] ? event.text
                                       : (event.encrypted ? "ENCRYPTED FRAME" : "WAITING");
-  char first[18]{}, second[18]{};
-  split_message(message, 17, first, second);
-  text(first, x + 16, y + 48, TFT_WHITE, 3, middle_left);
-  if (second[0]) text(second, x + 16, y + 76, TFT_WHITE, 3, middle_left);
+  if (has_non_ascii(message)) {
+    char lines[2][116]{};
+    const size_t n = wrap_utf8_lines(message, w - 32, 1.25f, lines, 2);
+    if (n >= 1) text_utf8(lines[0], x + 16, y + 48, TFT_WHITE, 1.25f, middle_left);
+    if (n >= 2) text_utf8(lines[1], x + 16, y + 74, TFT_WHITE, 1.25f, middle_left);
+  } else {
+    char first[18]{}, second[18]{};
+    split_message(message, 17, first, second);
+    text(first, x + 16, y + 48, TFT_WHITE, 3, middle_left);
+    if (second[0]) text(second, x + 16, y + 76, TFT_WHITE, 3, middle_left);
+  }
 }
 
 void draw_overview_dynamic() {
@@ -693,10 +1024,19 @@ void draw_nodes_dynamic() {
     M5.Display.fillRoundRect(48, y, 736, 46, 7, selected ? 0x1264 : kBg);
     M5.Display.drawRoundRect(48, y, 736, 46, 7, selected ? kGreen : kGrid);
     char value[32];
-    node_name(node, value, 22);
+    node_name(node, value, sizeof(value));
     if (node.favorite) draw_star(63, y + 23, kYellow);
-    text(value, node.favorite ? 82 : 62, y + 23, selected ? kGreen : TFT_WHITE, 2,
-         middle_left);
+    if (has_non_ascii(value)) {
+      char clipped[36]{};
+      truncate_utf8_px(value, node.favorite ? 260 : 280, 1.0f, clipped, sizeof(clipped));
+      text_utf8(clipped, node.favorite ? 82 : 62, y + 23, selected ? kGreen : TFT_WHITE, 1.0f,
+                middle_left);
+    } else {
+      char ascii_clip[23]{};
+      strlcpy(ascii_clip, value, sizeof(ascii_clip));
+      text(ascii_clip, node.favorite ? 82 : 62, y + 23, selected ? kGreen : TFT_WHITE, 2,
+           middle_left);
+    }
     snprintf(value, sizeof(value), "%s", node.hops == UINT8_MAX ? "—" : "HOPS");
     if (node.hops != UINT8_MAX) snprintf(value, sizeof(value), "%u", node.hops);
     text(value, 356, y + 23, TFT_WHITE, 2, middle_left);
@@ -723,11 +1063,19 @@ void draw_nodes_dynamic() {
   const Node* node = g_snapshot.node_count ? &g_snapshot.nodes[
       std::min<size_t>(g_snapshot.selected_node, g_snapshot.node_count - 1)] : nullptr;
   char value[64];
-  if (node) node_name(*node, value, node->favorite ? 29 : 31);
+  if (node) node_name(*node, value, sizeof(value));
   else strlcpy(value, "—", sizeof(value));
   if (node && node->favorite) draw_star(856, 236, kYellow);
-  text(value, node && node->favorite ? 876 : 854, 236, node ? kGreen : kMuted, 2,
-       middle_left);
+  if (node && has_non_ascii(value)) {
+    char clipped[40]{};
+    truncate_utf8_px(value, node->favorite ? 340 : 362, 1.0f, clipped, sizeof(clipped));
+    text_utf8(clipped, node->favorite ? 876 : 854, 236, kGreen, 1.0f, middle_left);
+  } else {
+    char ascii_clip[32]{};
+    strlcpy(ascii_clip, value, node && node->favorite ? 29 : 31);
+    text(ascii_clip, node && node->favorite ? 876 : 854, 236, node ? kGreen : kMuted, 2,
+         middle_left);
+  }
   if (node) {
     format_id(value, sizeof(value), node->id);
     text(value, 854, 268, TFT_WHITE, 2, middle_left);
@@ -775,29 +1123,194 @@ void draw_nodes_dynamic() {
   button(1040, 532, 190, 44, "EXPORT LOG", kCyan);
 }
 
+void draw_messages_dynamic() {
+  const auto table = lora_channels::snapshot();
+  uint8_t enabled[lora_channels::kMaxChannels]{};
+  const size_t enabled_n = collect_enabled_channels(enabled);
+  bool selected_valid = false;
+  for (size_t i = 0; i < enabled_n; ++i) {
+    if (enabled[i] == g_msg_channel) {
+      selected_valid = true;
+      break;
+    }
+  }
+  if (!selected_valid) {
+    g_msg_channel = enabled[0];
+    g_msg_offset = 0;
+  }
+  lora_messages::clear_unread(g_msg_channel);
+
+  // Left column: channel list (x=32..336, y=188..620)
+  M5.Display.fillRect(30, 186, 308, 434, kPanel);
+  for (size_t row = 0; row < enabled_n; ++row) {
+    const uint8_t ch_idx = enabled[row];
+    const int y = 188 + static_cast<int>(row) * 54;
+    const bool selected = (ch_idx == g_msg_channel);
+    M5.Display.fillRoundRect(34, y, 300, 48, 8, selected ? 0x1264 : kBg);
+    M5.Display.drawRoundRect(34, y, 300, 48, 8, selected ? kGreen : kGrid);
+
+    lora_channels::ResolvedChannel res{};
+    (void)lora_channels::resolve_channel(table, ch_idx, primary_fallback_channel_name(), &res);
+    char label[40]{};
+    snprintf(label, sizeof(label), "#%u %s", static_cast<unsigned>(ch_idx), res.effective_name);
+    char clipped_label[40]{};
+    truncate_utf8_px(label, 224, 1.0f, clipped_label, sizeof(clipped_label));
+    text_utf8(clipped_label, 44, y + 16, selected ? kGreen : TFT_WHITE, 1.0f, middle_left);
+
+    const uint16_t unread_n = lora_messages::unread(ch_idx);
+    const size_t msg_n = lora_messages::count(ch_idx);
+    if (unread_n > 0) {
+      char badge[12];
+      snprintf(badge, sizeof(badge), "+%u", static_cast<unsigned>(std::min<uint16_t>(unread_n, 99)));
+      M5.Display.fillRoundRect(284, y + 6, 42, 20, 6, kGreen);
+      text(badge, 305, y + 16, TFT_BLACK, 1);
+    } else if (msg_n > 0) {
+      char cnt[12];
+      snprintf(cnt, sizeof(cnt), "%u", static_cast<unsigned>(msg_n));
+      text(cnt, 324, y + 16, kMuted, 1, middle_right);
+    } else {
+      char hbuf[10];
+      snprintf(hbuf, sizeof(hbuf), "#%02X", static_cast<unsigned>(res.hash));
+      text(hbuf, 324, y + 16, kMuted, 1, middle_right);
+    }
+
+    lora_messages::Message preview{};
+    if (lora_messages::latest_preview(ch_idx, &preview)) {
+      char pclip[48]{};
+      truncate_utf8_px(preview.text, 276, 1.0f, pclip, sizeof(pclip));
+      text_utf8(pclip, 44, y + 36, kMuted, 1.0f, middle_left);
+    } else {
+      text("No messages yet", 44, y + 36, kMuted, 1, middle_left);
+    }
+  }
+
+  // Right column header (channel name + PSK summary + hash)
+  M5.Display.fillRect(368, 142, 570, 42, kPanel);
+  lora_channels::ResolvedChannel active_res{};
+  (void)lora_channels::resolve_channel(table, g_msg_channel, primary_fallback_channel_name(),
+                                       &active_res);
+  char psk_sum[32]{};
+  lora_channels::format_psk_summary(table.channels[g_msg_channel], psk_sum, sizeof(psk_sum));
+  char title_buf[48]{};
+  snprintf(title_buf, sizeof(title_buf), "#%u %s", static_cast<unsigned>(g_msg_channel),
+           active_res.effective_name);
+  text_utf8(title_buf, 374, 155, kGreen, 1.25f, middle_left);
+  char sub_buf[80]{};
+  snprintf(sub_buf, sizeof(sub_buf), "%s  |  PSK %s  |  HASH 0x%02X",
+           g_msg_channel == 0 ? "PRIMARY" : "SECONDARY", psk_sum,
+           static_cast<unsigned>(active_res.hash));
+  text(sub_buf, 374, 176, kCyan, 1, middle_left);
+
+  // Right column message list (x=368..1244, y=194..620)
+  M5.Display.fillRect(366, 192, 878, 428, kPanel);
+  const size_t total = lora_messages::count(g_msg_channel);
+  const size_t max_off = message_max_offset(g_msg_channel);
+  g_msg_offset = std::min(g_msg_offset, max_off);
+  const size_t visible = std::min(kMessageRows, total > g_msg_offset ? total - g_msg_offset : 0);
+
+  const uint32_t now_ms = millis();
+  for (size_t i = 0; i < visible; ++i) {
+    lora_messages::Message msg{};
+    if (!lora_messages::get_newest(g_msg_channel, g_msg_offset + i, &msg)) break;
+    const int y = 196 + static_cast<int>(i) * 104;
+    M5.Display.fillRoundRect(368, y, 804, 98, 9, kBg);
+    M5.Display.drawRoundRect(368, y, 804, 98, 9, kGrid);
+
+    // Resolve live sender name from NodeDB (falls back to stored sender_name or !ID)
+    char sender[48]{};
+    const Node* node = find_node(msg.sender);
+    if (node != nullptr && node->name[0]) {
+      snprintf(sender, sizeof(sender), "%s (!%08lX)", node->name,
+               static_cast<unsigned long>(msg.sender));
+    } else if (msg.sender_name[0]) {
+      snprintf(sender, sizeof(sender), "%s (!%08lX)", msg.sender_name,
+               static_cast<unsigned long>(msg.sender));
+    } else {
+      format_id(sender, sizeof(sender), msg.sender);
+    }
+    char clipped_sender[52]{};
+    truncate_utf8_px(sender, 430, 1.0f, clipped_sender, sizeof(clipped_sender));
+    text_utf8(clipped_sender, 382, y + 18, kGreen, 1.0f, middle_left);
+
+    // Metadata on top-right: time/age + hops + SNR
+    char meta[56]{};
+    char tbuf[20]{};
+    if (msg.received_utc != 0) {
+      const uint32_t ds = msg.received_utc % 86400u;
+      snprintf(tbuf, sizeof(tbuf), "%02lu:%02lu:%02luZ",
+               static_cast<unsigned long>(ds / 3600u),
+               static_cast<unsigned long>((ds / 60u) % 60u),
+               static_cast<unsigned long>(ds % 60u));
+    } else if (msg.received_ms != 0) {
+      snprintf(tbuf, sizeof(tbuf), "%lus ago",
+               static_cast<unsigned long>((now_ms - msg.received_ms) / 1000u));
+    } else {
+      strlcpy(tbuf, "SAVED", sizeof(tbuf));
+    }
+    char hbuf[12]{};
+    if (msg.hops != UINT8_MAX) snprintf(hbuf, sizeof(hbuf), " %uh", static_cast<unsigned>(msg.hops));
+    char sbuf[16]{};
+    if (msg.snr_tenths != INT16_MAX)
+      snprintf(sbuf, sizeof(sbuf), " %+.1fdB", msg.snr_tenths / 10.0);
+    snprintf(meta, sizeof(meta), "%s%s%s", tbuf, hbuf, sbuf);
+    text(meta, 1158, y + 18, kMuted, 1, middle_right);
+
+    // Body: wrapped UTF-8 text via efontJA_16 (scale 1.5 => 24 px crisp Japanese + ASCII)
+    char lines[2][116]{};
+    const size_t line_n = wrap_utf8_lines(msg.text, 774, 1.5f, lines, 2);
+    if (line_n >= 1) text_utf8(lines[0], 382, y + 48, TFT_WHITE, 1.5f, middle_left);
+    if (line_n >= 2) text_utf8(lines[1], 382, y + 78, TFT_WHITE, 1.5f, middle_left);
+  }
+
+  if (total == 0) {
+    char empty[80]{};
+    snprintf(empty, sizeof(empty), "NO MESSAGES ON #%u %s YET",
+             static_cast<unsigned>(g_msg_channel), active_res.effective_name);
+    text_utf8(empty, 770, 384, kMuted, 1.25f, middle_center);
+    char hint[72]{};
+    snprintf(hint, sizeof(hint), "Listening on %.3f MHz  (hash 0x%02X)",
+             g_snapshot.frequency_hz / 1000000.0, static_cast<unsigned>(active_res.hash));
+    text(hint, 770, 424, kMuted, 1);
+  }
+
+  const bool can_up = g_msg_offset > 0;
+  const bool can_dn = g_msg_offset < max_off;
+  button(kMsgUpBtn, "^", can_up ? kCyan : kMuted);
+  button(kMsgDnBtn, "v", can_dn ? kCyan : kMuted);
+  if (total > 0) {
+    char page[20]{};
+    snprintf(page, sizeof(page), "%u-%u/%u", static_cast<unsigned>(g_msg_offset + 1),
+             static_cast<unsigned>(g_msg_offset + visible), static_cast<unsigned>(total));
+    text(page, kMsgUpBtn.x + kMsgUpBtn.w / 2, 404, kMuted, 1);
+  }
+}
+
 void draw_traffic_dynamic() {
-  M5.Display.fillRect(42, 240, 1192, 360, kPanel);
+  M5.Display.fillRect(42, 240, 1196, 362, kPanel);
   const size_t event_count = visible_event_count();
   g_traffic_offset = std::min(g_traffic_offset, traffic_max_offset());
-  const size_t visible = std::min(kTrafficRows, event_count - g_traffic_offset);
+  const size_t visible =
+      std::min(kTrafficRows, event_count > g_traffic_offset ? event_count - g_traffic_offset : 0);
   for (size_t i = 0; i < visible; ++i) {
-    const Event* event = visible_event_at(g_traffic_offset + i);
-    if (event) draw_event_row(*event, 50, 246 + static_cast<int>(i) * 72, 1118);
+    Event event{};
+    if (visible_event_at(g_traffic_offset + i, &event))
+      draw_event_row(event, 50, 246 + static_cast<int>(i) * 72, 1116);
   }
-  if (event_count == 0) text("WAITING FOR DECODED TRAFFIC", 820, 390, kMuted, 2);
+  if (event_count == 0) text("WAITING FOR DECODED TRAFFIC", 610, 390, kMuted, 2);
   char value[48];
+  M5.Display.fillRect(920, 158, 310, 24, kPanel);
   snprintf(value, sizeof(value), "FILTER: %s", g_traffic_filter == 0 ? "ALL" : "SUPPORTED");
-  text(value, 1150, 170, kCyan, 1, middle_right);
+  text(value, 1220, 170, kCyan, 1, middle_right);
   const bool can_scroll_up = g_traffic_offset > 0;
   const bool can_scroll_down = g_traffic_offset < traffic_max_offset();
-  button(1188, 248, 36, 44, "^", can_scroll_up ? kCyan : kMuted);
-  button(1188, 548, 36, 44, "v", can_scroll_down ? kCyan : kMuted);
+  button(kTrafUpBtn, "^", can_scroll_up ? kCyan : kMuted);
+  button(kTrafDnBtn, "v", can_scroll_down ? kCyan : kMuted);
   if (event_count) {
-    snprintf(value, sizeof(value), "%u-%u / %u",
+    snprintf(value, sizeof(value), "%u-%u/%u",
              static_cast<unsigned>(g_traffic_offset + 1),
              static_cast<unsigned>(g_traffic_offset + visible),
              static_cast<unsigned>(event_count));
-    text(value, 1206, 526, kMuted, 1);
+    text(value, kTrafUpBtn.x + kTrafUpBtn.w / 2, 422, kMuted, 1);
   }
 }
 
@@ -897,19 +1410,24 @@ void draw_map_dynamic(bool details=true) {
 
 void draw_health_dynamic() {
   char value[48];
+  // Clear dynamic value rows inside the 5 top cards (centers: 152, 408, 664, 920, 1148)
+  const int xs[] = {32, 298, 544, 810, 1056};
+  const int ws[] = {240, 220, 240, 220, 184};
+  for (int i = 0; i < 5; ++i) M5.Display.fillRect(xs[i], 178, ws[i], 38, kPanel);
   snprintf(value, sizeof(value), "%.3f MHz", g_snapshot.frequency_hz / 1000000.0);
-  text(value, 139, 196, TFT_WHITE, 2);
-  text(g_snapshot.region[0] ? g_snapshot.region : "US", 358, 196, TFT_WHITE, 2);
-  text(g_snapshot.running ? "PASSIVE RX" : "STOPPED", 596, 196,
+  text(value, 152, 196, TFT_WHITE, 2);
+  text(g_snapshot.region[0] ? g_snapshot.region : "US", 408, 196, TFT_WHITE, 2);
+  text(g_snapshot.running ? "PASSIVE RX" : "STOPPED", 664, 196,
        g_snapshot.running ? kGreen : kMuted, 2);
   snprintf(value, sizeof(value), "%lu", static_cast<unsigned long>(g_snapshot.encrypted_frames));
-  text(value, 839, 196, g_snapshot.encrypted_frames ? kYellow : TFT_WHITE, 2);
-  snprintf(value, sizeof(value), "%u", g_snapshot.node_count); text(value, 1052, 196, kGreen, 2);
-  text("RX ONLY", 1200, 196, kGreen, 2);
+  text(value, 920, 196, g_snapshot.encrypted_frames ? kYellow : TFT_WHITE, 2);
+  snprintf(value, sizeof(value), "%u", g_snapshot.node_count);
+  text(value, 1148, 196, kGreen, 2);
   M5.Display.fillRect(40, 290, 780, 240, kPanel);
   M5.Display.fillRect(870, 290, 360, 240, kPanel);
   draw_event_row(g_snapshot.events[0], 880, 306, 340);
   draw_event_row(g_snapshot.events[1], 880, 382, 340);
+  M5.Display.fillRect(40, 536, 788, 22, kPanel);
   snprintf(value, sizeof(value), "RATE %.3f MSPS", g_snapshot.effective_sps / 1000000.0);
   text(value, 60, 548, kGreen, 1, middle_left);
   snprintf(value, sizeof(value), "USB %lu  DROP %lu  CRC %lu  PPM %+d",
@@ -928,6 +1446,7 @@ void draw_health_dynamic() {
 
 void draw_dynamic() {
   if (g_view == View::overview) draw_overview_dynamic();
+  else if (g_view == View::messages) draw_messages_dynamic();
   else if (g_view == View::nodes) draw_nodes_dynamic();
   else if (g_view == View::traffic) draw_traffic_dynamic();
   else if (g_view == View::map) draw_map_dynamic();
@@ -939,9 +1458,9 @@ void draw_dynamic() {
                static_cast<unsigned long>(g_snapshot.survey_progress),
                static_cast<unsigned>(lora_channel::survey_span_count()));
     }
-    const int scan_x = g_view == View::overview ? 34 : 24;
-    const int record_x = g_view == View::overview ? 300 : 284;
-    const int width = g_view == View::overview ? 250 : 242;
+    const int scan_x = g_view == View::overview ? kOvScanBtn.x : 24;
+    const int record_x = g_view == View::overview ? kOvRecBtn.x : 284;
+    const int width = g_view == View::overview ? kOvScanBtn.w : 242;
     button(scan_x, 578, width, 48, scan_label,
            g_snapshot.survey_active ? kGreen : kCyan, g_snapshot.survey_active);
     const char* record_label = g_snapshot.iq_recording ? "CAPTURING IQ"
@@ -956,7 +1475,7 @@ void draw_dynamic() {
 void draw_channels_overlay() {
   M5.Display.fillRoundRect(kOverlay.x, kOverlay.y, kOverlay.w, kOverlay.h, 14, kBg);
   M5.Display.drawRoundRect(kOverlay.x, kOverlay.y, kOverlay.w, kOverlay.h, 14, kCyan);
-  text("MESHTASTIC CONFIG", kOverlay.x + 26, kOverlay.y + 30, kCyan, 2, middle_left);
+  text("LORA SETUP", kOverlay.x + 26, kOverlay.y + 30, kCyan, 2, middle_left);
   button(kTabPresetBtn, "PRESET", g_picker_tab == 0 ? kGreen : kCyan, g_picker_tab == 0);
   button(kTabManualBtn, "MANUAL", g_picker_tab == 1 ? kYellow : kCyan, g_picker_tab == 1);
   button(kCloseBtn, "CLOSE", kYellow);
@@ -1173,6 +1692,83 @@ void draw_channels_overlay() {
   }
 }
 
+void draw_mesh_channels_overlay() {
+  M5.Display.fillRoundRect(kOverlay.x, kOverlay.y, kOverlay.w, kOverlay.h, 14, kBg);
+  M5.Display.drawRoundRect(kOverlay.x, kOverlay.y, kOverlay.w, kOverlay.h, 14, kGreen);
+  text("MESHTASTIC CHANNELS (0-7)", kOverlay.x + 26, kOverlay.y + 30, kGreen, 2, middle_left);
+  button(kMcReloadBtn, "RELOAD SD", kCyan);
+  button(kCloseBtn, "CLOSE", kYellow);
+  M5.Display.drawFastHLine(kOverlay.x + 20, kOverlay.y + 58, kOverlay.w - 40, kGrid);
+
+  const auto table = lora_channels::snapshot();
+  const char* fallback_name = primary_fallback_channel_name();
+  size_t active_n = 0;
+
+  for (size_t i = 0; i < lora_channels::kMaxChannels; ++i) {
+    const auto& ch = table.channels[i];
+    const bool enabled = ch.role != lora_channels::Role::disabled;
+    if (enabled) ++active_n;
+    const bool selected = (i == g_mesh_channel_selected);
+    const Rect r = mc_slot_rect(i);
+    M5.Display.fillRoundRect(r.x, r.y, r.w, r.h, 9, selected ? 0x1264 : kPanel);
+    M5.Display.drawRoundRect(r.x, r.y, r.w, r.h, 9,
+                             selected ? kGreen : (enabled ? kCyan : kGrid));
+
+    if (enabled) {
+      lora_channels::ResolvedChannel res{};
+      (void)lora_channels::resolve_channel(table, i, fallback_name, &res);
+      char top_line[48]{};
+      snprintf(top_line, sizeof(top_line), "#%u %s  %s", static_cast<unsigned>(i),
+               i == 0 ? "PRI" : "SEC", res.effective_name);
+      char clipped[48]{};
+      truncate_utf8_px(top_line, r.w - 104, 1.0f, clipped, sizeof(clipped));
+      text_utf8(clipped, r.x + 14, r.y + 21, selected ? kGreen : TFT_WHITE, 1.0f, middle_left);
+
+      char hbuf[12]{};
+      snprintf(hbuf, sizeof(hbuf), "#0x%02X", static_cast<unsigned>(res.hash));
+      text(hbuf, r.x + r.w - 14, r.y + 21, kCyan, 1, middle_right);
+
+      char psk_sum[32]{};
+      lora_channels::format_psk_summary(ch, psk_sum, sizeof(psk_sum));
+      char bot_line[64]{};
+      snprintf(bot_line, sizeof(bot_line), "PSK: %s%s", psk_sum,
+               (i == 0 && ch.name[0] == '\0') ? "  (preset name)" : "");
+      text(bot_line, r.x + 14, r.y + 49, kMuted, 1, middle_left);
+    } else {
+      char top_line[32]{};
+      snprintf(top_line, sizeof(top_line), "#%u  EMPTY SLOT", static_cast<unsigned>(i));
+      text(top_line, r.x + 14, r.y + 23, selected ? kYellow : kMuted, 2, middle_left);
+      text("Select and tap + ADD SECONDARY CH", r.x + 14, r.y + 50, kMuted, 1, middle_left);
+    }
+  }
+
+  const auto& sel_ch = table.channels[g_mesh_channel_selected];
+  const bool sel_enabled = sel_ch.role != lora_channels::Role::disabled;
+  if (!sel_enabled && g_mesh_channel_selected > 0) {
+    button(kMcAddBtn, "+ ADD SECONDARY CH", kGreen, true);
+    text("Or edit /orcsdr/lora_channels.cfg on SD", 522, 542, kMuted, 2, middle_left);
+  } else {
+    button(kMcEditNameBtn, "EDIT NAME", kCyan);
+    button(kMcEditPskBtn, "EDIT PSK", kCyan);
+    button(kMcCyclePskBtn, "QUICK PSK", kCyan);
+    if (g_mesh_channel_selected == 0) {
+      button(kMcDeleteBtn, "PRIMARY LOCKED", kMuted);
+    } else {
+      button(kMcDeleteBtn, "DELETE CH", kYellow);
+    }
+  }
+
+  M5.Display.drawFastHLine(kOverlay.x + 20, 580, kOverlay.w - 40, kGrid);
+  char footer_l[80]{};
+  snprintf(footer_l, sizeof(footer_l), "FILE: %s (%s)", lora_channels::kConfigPath,
+           lora_channels::sd_synced() ? "SD SYNCED" : "NVS BACKUP");
+  text(footer_l, 146, 602, lora_channels::sd_synced() ? kGreen : kYellow, 1, middle_left);
+  char footer_r[72]{};
+  snprintf(footer_r, sizeof(footer_r), "ACTIVE: %u / %u   |   PSK: AQ== / EQ== / B64 / HEX",
+           static_cast<unsigned>(active_n), static_cast<unsigned>(lora_channels::kMaxChannels));
+  text(footer_r, 1134, 602, kMuted, 1, middle_right);
+}
+
 void draw_static() {
   M5.Display.fillScreen(kBg);
   draw_header();
@@ -1186,13 +1782,15 @@ void draw_static() {
     return;
   }
   if (g_view == View::overview) draw_overview_static();
+  else if (g_view == View::messages) draw_messages_static();
   else if (g_view == View::nodes) draw_nodes_static();
   else if (g_view == View::traffic) draw_traffic_static();
   else if (g_view == View::map) draw_map_static();
   else draw_health_static();
   draw_tabs();
   draw_dynamic();
-  if (g_channels_open && g_view == View::overview) draw_channels_overlay();
+  if (g_mesh_channels_open) draw_mesh_channels_overlay();
+  else if (g_channels_open && g_view == View::overview) draw_channels_overlay();
 }
 
 }  // namespace
@@ -1201,7 +1799,9 @@ void enter(const Snapshot& snapshot) {
   g_snapshot = snapshot;
   g_active = true;
   g_channels_open = false;
+  g_mesh_channels_open = false;
   g_freq_keypad_open = false;
+  g_local_dirty = false;
   if (g_text_edit != TextEditKind::none) {
     text_editor::close();
     g_text_edit = TextEditKind::none;
@@ -1222,6 +1822,7 @@ void enter(const Snapshot& snapshot) {
 void leave() {
   g_map_drag=false;
   g_channels_open = false;
+  g_mesh_channels_open = false;
   g_freq_keypad_open = false;
   if (g_text_edit != TextEditKind::none) {
     text_editor::close();
@@ -1243,6 +1844,8 @@ void update(const Snapshot& snapshot) {
     g_snapshot = snapshot;
     return;
   }
+  const bool force_redraw = g_local_dirty;
+  g_local_dirty = false;
   const bool static_rf_changed =
       snapshot.frequency_hz != g_snapshot.frequency_hz ||
       snapshot.bandwidth_hz != g_snapshot.bandwidth_hz ||
@@ -1251,7 +1854,10 @@ void update(const Snapshot& snapshot) {
       snapshot.preset_index != g_snapshot.preset_index ||
       snapshot.use_preset != g_snapshot.use_preset ||
       snapshot.dongle_ppm != g_snapshot.dongle_ppm;
-  const bool content_changed = snapshot.revision != g_snapshot.revision || static_rf_changed;
+  const bool content_changed =
+      force_redraw || snapshot.revision != g_snapshot.revision ||
+      snapshot.messages_revision != g_snapshot.messages_revision ||
+      snapshot.channels_revision != g_snapshot.channels_revision || static_rf_changed;
   bool map_content_changed=snapshot.node_count!=g_snapshot.node_count||
       snapshot.selected_node!=g_snapshot.selected_node;
   for(size_t i=0;!map_content_changed&&i<std::min<size_t>(snapshot.node_count,kNodeCapacity);++i) {
@@ -1262,24 +1868,34 @@ void update(const Snapshot& snapshot) {
   g_snapshot = snapshot;
   if (g_header_running != g_snapshot.running || g_header_wifi != g_snapshot.wifi_connected ||
       g_header_decoder != g_snapshot.native_decoder_ready ||
-      g_header_key != g_snapshot.key_loaded) {
+      g_header_key != g_snapshot.key_loaded ||
+      g_header_channels != g_snapshot.active_channel_count) {
     M5.Display.startWrite();
     draw_header();
+    M5.Display.endWrite();
+  }
+  const uint32_t unread_now = lora_messages::total_unread();
+  if (unread_now != g_last_unread_seen) {
+    M5.Display.startWrite();
+    draw_tabs();
     M5.Display.endWrite();
   }
   const uint32_t now = millis();
   const bool needs_age_refresh = g_view != View::traffic || g_traffic_details;
   const bool map_changed=g_view==View::map&&g_map_revision_seen!=maps::revision();
-  if(g_view==View::map&&!map_changed&&!map_content_changed)return;
-  if (!map_changed&&!content_changed &&
+  if(g_view==View::map&&!map_changed&&!map_content_changed&&!force_redraw&&!g_mesh_channels_open)return;
+  if (!map_changed && !content_changed &&
       (!needs_age_refresh || now - g_last_dynamic_ms < kDynamicRefreshIntervalMs)) return;
   g_last_dynamic_ms = now;
   M5.Display.startWrite();
-  if (g_channels_open && g_view == View::overview) {
+  if (g_mesh_channels_open) {
+    draw_mesh_channels_overlay();
+  } else if (g_channels_open && g_view == View::overview) {
     draw_channels_overlay();
   } else {
     if (static_rf_changed && g_view == View::overview) draw_overview_static();
     draw_dynamic();
+    if (lora_messages::total_unread() != g_last_unread_seen) draw_tabs();
   }
   M5.Display.endWrite();
 }
@@ -1397,9 +2013,72 @@ Action handle_touch(int32_t x, int32_t y) {
       text_editor::close();
       g_text_edit = TextEditKind::none;
       draw_static();
-      return {kind == TextEditKind::channel_name ? ActionKind::set_channel_name
-                                                 : ActionKind::set_psk_text};
+      if (kind == TextEditKind::channel_name) return {ActionKind::set_channel_name};
+      if (kind == TextEditKind::psk) return {ActionKind::set_psk_text};
+      if (kind == TextEditKind::mesh_ch_add)
+        return {ActionKind::mesh_channel_add, g_text_edit_slot};
+      if (kind == TextEditKind::mesh_ch_name)
+        return {ActionKind::mesh_channel_set_name, g_text_edit_slot};
+      return {ActionKind::mesh_channel_set_psk, g_text_edit_slot};
     }
+    return {};
+  }
+  if (g_mesh_channels_open) {
+    if (hit(x, y, kCloseBtn)) {
+      g_mesh_channels_open = false;
+      draw_static();
+      return {};
+    }
+    if (hit(x, y, kMcReloadBtn)) return {ActionKind::mesh_channel_reload_sd};
+    for (size_t i = 0; i < lora_channels::kMaxChannels; ++i) {
+      if (hit(x, y, mc_slot_rect(i))) {
+        g_mesh_channel_selected = static_cast<uint8_t>(i);
+        g_local_dirty = true;
+        return {ActionKind::refresh};
+      }
+    }
+    const auto sel_ch = lora_channels::channel_at(g_mesh_channel_selected);
+    const bool sel_enabled = sel_ch.role != lora_channels::Role::disabled;
+    if (!sel_enabled && g_mesh_channel_selected > 0) {
+      if (hit(x, y, kMcAddBtn)) {
+        g_text_edit = TextEditKind::mesh_ch_add;
+        g_text_edit_slot = g_mesh_channel_selected;
+        char title[40];
+        snprintf(title, sizeof(title), "NEW SECONDARY CH #%u NAME",
+                 static_cast<unsigned>(g_mesh_channel_selected));
+        text_editor::begin(title, "", 15, false, "CREATE");
+        text_editor::draw();
+        return {};
+      }
+    } else {
+      if (hit(x, y, kMcEditNameBtn)) {
+        g_text_edit = TextEditKind::mesh_ch_name;
+        g_text_edit_slot = g_mesh_channel_selected;
+        char title[48];
+        snprintf(title, sizeof(title),
+                 g_mesh_channel_selected == 0 ? "CH #0 NAME (EMPTY = PRESET)" : "CH #%u NAME",
+                 static_cast<unsigned>(g_mesh_channel_selected));
+        text_editor::begin(title, sel_ch.name, 15, false, "APPLY");
+        text_editor::draw();
+        return {};
+      }
+      if (hit(x, y, kMcEditPskBtn)) {
+        g_text_edit = TextEditKind::mesh_ch_psk;
+        g_text_edit_slot = g_mesh_channel_selected;
+        char psk_cfg[64]{};
+        lora_channels::format_psk_config(sel_ch, psk_cfg, sizeof(psk_cfg));
+        text_editor::begin("PSK (AQ==, EQ==, NONE, B64, HEX)", psk_cfg, 64, false, "APPLY");
+        text_editor::draw();
+        return {};
+      }
+      if (hit(x, y, kMcCyclePskBtn))
+        return {ActionKind::mesh_channel_cycle_psk, g_mesh_channel_selected};
+      if (g_mesh_channel_selected > 0 && hit(x, y, kMcDeleteBtn))
+        return {ActionKind::mesh_channel_delete, g_mesh_channel_selected};
+    }
+    if (hit(x, y, kOverlay)) return {};
+    g_mesh_channels_open = false;
+    draw_static();
     return {};
   }
   if (g_channels_open && g_view == View::overview) {
@@ -1493,8 +2172,12 @@ Action handle_touch(int32_t x, int32_t y) {
   }
   if (audio_header::home_hit(x, y)) return {ActionKind::exit_home};
   if (audio_header::settings_hit(x, y)) return {ActionKind::open_settings};
-  if (hit(x, y, 0, kTabsY, 1280, 80))
-    return {ActionKind::select_view, static_cast<uint32_t>(x / kTabW)};
+  if (hit(x, y, 0, kTabsY, 1280, 80)) {
+    const uint32_t tab_idx =
+        std::min<uint32_t>(static_cast<uint32_t>(x / kTabW),
+                           static_cast<uint32_t>(View::count) - 1u);
+    return {ActionKind::select_view, tab_idx};
+  }
   if (g_view == View::overview) {
     if (hit(x, y, kPaletteChipX, kStyleChipY, kStyleChipW, kStyleChipH)) {
       waterfall_style::next_palette(waterfall_style::Screen::lora);
@@ -1510,10 +2193,45 @@ Action handle_touch(int32_t x, int32_t y) {
       M5.Display.endWrite();
       return {};
     }
-    if (hit(x, y, 34, 578, 250, 48)) return {ActionKind::scan_toggle};
-    if (hit(x, y, 300, 578, 250, 48)) return {ActionKind::record_iq_toggle};
-    if (hit(x, y, 566, 578, 250, 48)) return {ActionKind::open_channels};
-    if (hit(x, y, 832, 578, 294, 48)) return {ActionKind::logging_toggle};
+    if (hit(x, y, kOvScanBtn)) return {ActionKind::scan_toggle};
+    if (hit(x, y, kOvRecBtn)) return {ActionKind::record_iq_toggle};
+    if (hit(x, y, kOvSetupBtn)) return {ActionKind::open_channels};
+    if (hit(x, y, kOvChanBtn)) return {ActionKind::open_mesh_channels};
+    if (hit(x, y, kOvLogBtn)) return {ActionKind::logging_toggle};
+  } else if (g_view == View::messages) {
+    if (hit(x, y, kMsgEditChBtn)) return {ActionKind::open_mesh_channels};
+    if (hit(x, y, kMsgLatestBtn)) {
+      if (g_msg_offset != 0) {
+        g_msg_offset = 0;
+        g_local_dirty = true;
+        return {ActionKind::refresh};
+      }
+      return {};
+    }
+    if (hit(x, y, kMsgClearBtn)) return {ActionKind::clear_channel_messages, g_msg_channel};
+    if (hit(x, y, kMsgUpBtn) && g_msg_offset > 0) {
+      --g_msg_offset;
+      g_local_dirty = true;
+      return {ActionKind::refresh};
+    }
+    if (hit(x, y, kMsgDnBtn) && g_msg_offset < message_max_offset(g_msg_channel)) {
+      ++g_msg_offset;
+      g_local_dirty = true;
+      return {ActionKind::refresh};
+    }
+    // Left column channel list rows (x=34..334, y=188 + row*54, h=48)
+    if (x >= 34 && x < 334 && y >= 188 && y < 620) {
+      uint8_t enabled[lora_channels::kMaxChannels]{};
+      const size_t enabled_n = collect_enabled_channels(enabled);
+      const size_t row = static_cast<size_t>((y - 188) / 54);
+      if (row < enabled_n && (y - 188) % 54 < 48) {
+        g_msg_channel = enabled[row];
+        g_msg_offset = 0;
+        lora_messages::clear_unread(g_msg_channel);
+        g_local_dirty = true;
+        return {ActionKind::refresh};
+      }
+    }
   } else if (g_view == View::nodes) {
     if (hit(x, y, 48, 236, 736, 324)) return {ActionKind::select_node,
         [&]() {
@@ -1526,17 +2244,19 @@ Action handle_touch(int32_t x, int32_t y) {
     if (hit(x, y, 1040, 478, 190, 44)) return {ActionKind::toggle_favorite};
     if (hit(x, y, 840, 532, 190, 44)) {
       g_node_details = !g_node_details;
+      g_local_dirty = true;
       return {ActionKind::refresh};
     }
     if (hit(x, y, 1040, 532, 190, 44)) return {ActionKind::export_log};
   } else if (g_view == View::traffic) {
-    if (hit(x, y, 1188, 248, 36, 44) && g_traffic_offset > 0) {
+    if (hit(x, y, kTrafUpBtn) && g_traffic_offset > 0) {
       --g_traffic_offset;
+      g_local_dirty = true;
       return {ActionKind::refresh};
     }
-    if (hit(x, y, 1188, 548, 36, 44) &&
-        g_traffic_offset < traffic_max_offset()) {
+    if (hit(x, y, kTrafDnBtn) && g_traffic_offset < traffic_max_offset()) {
       ++g_traffic_offset;
+      g_local_dirty = true;
       return {ActionKind::refresh};
     }
     if (hit(x, y, 50, 188, 270, 44)) return {ActionKind::toggle_packet_details};
@@ -1565,16 +2285,26 @@ Action handle_touch(int32_t x, int32_t y) {
 
 bool active() { return g_active; }
 bool spectrum_active() {
-  return !g_channels_open && !g_freq_keypad_open && g_text_edit == TextEditKind::none &&
-         g_active && (g_view == View::overview || g_view == View::rf_health);
+  return !g_channels_open && !g_mesh_channels_open && !g_freq_keypad_open &&
+         g_text_edit == TextEditKind::none && g_active &&
+         (g_view == View::overview || g_view == View::rf_health);
 }
 View view() { return g_view; }
 
 void open_channel_picker() {
   if (!g_active) return;
   g_view = View::overview;
+  g_mesh_channels_open = false;
   g_channels_open = true;
   g_picker_tab = g_snapshot.use_preset ? 0 : 1;
+  draw_static();
+}
+
+void open_mesh_channels() {
+  if (!g_active) return;
+  g_channels_open = false;
+  g_mesh_channels_open = true;
+  if (g_mesh_channel_selected >= lora_channels::kMaxChannels) g_mesh_channel_selected = 0;
   draw_static();
 }
 
@@ -1617,14 +2347,14 @@ MapState map_state() {
 }
 
 void service_map() {
-  if(g_active&&g_view==View::map&&!g_channels_open&&screens::owns(screens::Id::lora)&&
+  if(g_active&&g_view==View::map&&!g_channels_open&&!g_mesh_channels_open&&screens::owns(screens::Id::lora)&&
      g_map_revision_seen!=maps::revision()) {
     M5.Display.startWrite();draw_map_dynamic();M5.Display.endWrite();
   }
 }
 
 bool map_control(MapControl control,int east,int south) {
-  if(!g_active||g_view!=View::map||g_channels_open||!screens::owns(screens::Id::lora))return false;
+  if(!g_active||g_view!=View::map||g_channels_open||g_mesh_channels_open||!screens::owns(screens::Id::lora))return false;
   const bool was_following=g_follow_node;
   bool changed=false;
   switch(control) {
@@ -1668,7 +2398,7 @@ bool map_control(MapControl control,int east,int south) {
 }
 
 bool map_touch(int32_t x,int32_t y,bool pressed,bool new_press) {
-  if(!g_active||g_view!=View::map||g_channels_open||!screens::owns(screens::Id::lora)) {
+  if(!g_active||g_view!=View::map||g_channels_open||g_mesh_channels_open||!screens::owns(screens::Id::lora)) {
     g_map_drag=false;return false;
   }
   if(new_press) {
@@ -1742,7 +2472,7 @@ bool self_check() {
   snapshot.events[0].sender = snapshot.nodes[0].id;
   snapshot.events[0].received_ms = 1000;
   snapshot.events[0].received_utc = 52328;
-  if (static_cast<uint8_t>(View::count) != 5 || kTabW * 5 != 1280 ||
+  if (static_cast<uint8_t>(View::count) != 6 || tab_x(5) + tab_w(5) != 1280 ||
       !has_position(snapshot.nodes[0])) return false;
   const float scope_levels[] = {-50.0f, -49.0f, -48.0f, -10.0f};
   if (fabsf(estimate_noise_floor(scope_levels, 0, 4) + 52.0f) > 0.01f ||
@@ -1801,7 +2531,7 @@ bool self_check() {
   g_traffic_offset = 0;
   const bool traffic_scroll_ok = traffic_max_offset() == 3 &&
                                  handle_touch(1200, 560).kind == ActionKind::refresh &&
-                                 g_traffic_offset == 1 &&
+                                 g_traffic_offset == 1 && g_local_dirty &&
                                  handle_touch(1200, 260).kind == ActionKind::refresh &&
                                  g_traffic_offset == 0;
   const bool traffic_controls_ok =
@@ -1811,9 +2541,18 @@ bool self_check() {
       handle_touch(960, 210).kind == ActionKind::clear_events;
   g_snapshot.events[1].port = 99;
   g_traffic_filter = 1;
+  Event ev0{}, ev1{};
   const bool traffic_filter_ok = visible_event_count() == 1 &&
-                                 visible_event_at(0) == &g_snapshot.events[0] &&
-                                 visible_event_at(1) == nullptr;
+                                 visible_event_at(0, &ev0) && ev0.sender == snapshot.events[0].sender &&
+                                 !visible_event_at(1, &ev1);
+  g_view = View::overview;
+  const bool ov_controls_ok =
+      handle_touch(kOvSetupBtn.x + 20, kOvSetupBtn.y + 20).kind == ActionKind::open_channels &&
+      handle_touch(kOvChanBtn.x + 20, kOvChanBtn.y + 20).kind == ActionKind::open_mesh_channels;
+  g_view = View::messages;
+  const bool msg_controls_ok =
+      handle_touch(kMsgEditChBtn.x + 20, kMsgEditChBtn.y + 10).kind == ActionKind::open_mesh_channels &&
+      handle_touch(kMsgClearBtn.x + 20, kMsgClearBtn.y + 10).kind == ActionKind::clear_channel_messages;
   g_snapshot = saved_snapshot;
   g_node_filter = saved_node_filter;
   g_traffic_filter = saved_traffic_filter;
@@ -1822,9 +2561,11 @@ bool self_check() {
   g_node_details = saved_details;
   g_traffic_details = saved_traffic_details;
   g_traffic_offset = saved_traffic_offset;
+  g_local_dirty = false;
   if (!filter_ok || !controls_ok || !traffic_scroll_ok || !traffic_controls_ok ||
-      !traffic_filter_ok) return false;
-  return audio_header::self_check() && lora_channel::self_check();
+      !traffic_filter_ok || !ov_controls_ok || !msg_controls_ok) return false;
+  return audio_header::self_check() && lora_channel::self_check() &&
+         lora_channels::self_check() && lora_messages::self_check();
 }
 
 }  // namespace orcsdr::lora

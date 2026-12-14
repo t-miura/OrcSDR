@@ -6,6 +6,8 @@
 #include <cstring>
 
 #include "lora_channel_control.hpp"
+#include "lora_channels.hpp"
+#include "lora_message_store.hpp"
 #include "lora_native_decoder.hpp"
 #include "lora_preamble_detector.hpp"
 
@@ -242,6 +244,70 @@ bool handle_plan(const char* command, bool authenticated, const Hooks& hooks) {
     }
     emit(hooks, "RTL_LORA_PLAN_OK region=%s slot=%u frequency_hz=%u", chosen.region,
          static_cast<unsigned>(chosen.slot), static_cast<unsigned>(chosen.frequency_hz));
+    return true;
+  }
+  if (strcmp(command, "RTL_LORA_PLAN CH LIST") == 0) {
+    const auto table = lora_channels::snapshot();
+    const auto& sel = lora_channel::selection();
+    const char* fallback = lora_channel::effective_channel_name(sel);
+    emit(hooks, "RTL_LORA_CH_LIST count=%u sd_synced=%u path=\"%s\"",
+         static_cast<unsigned>(lora_channels::enabled_count()),
+         lora_channels::sd_synced() ? 1u : 0u, lora_channels::kConfigPath);
+    for (size_t i = 0; i < lora_channels::kMaxChannels; ++i) {
+      const auto& ch = table.channels[i];
+      if (ch.role == lora_channels::Role::disabled) continue;
+      lora_channels::ResolvedChannel res{};
+      (void)lora_channels::resolve_channel(table, i, fallback, &res);
+      char psk_cfg[64]{};
+      lora_channels::format_psk_config(ch, psk_cfg, sizeof(psk_cfg));
+      emit(hooks, "RTL_LORA_CH idx=%u role=%s name=\"%s\" eff=\"%s\" psk=\"%s\" hash=0x%02x msgs=%u unread=%u",
+           static_cast<unsigned>(i), i == 0 ? "PRIMARY" : "SECONDARY", ch.name,
+           res.effective_name, psk_cfg, static_cast<unsigned>(res.hash),
+           static_cast<unsigned>(lora_messages::count(static_cast<uint8_t>(i))),
+           static_cast<unsigned>(lora_messages::unread(static_cast<uint8_t>(i))));
+    }
+    return true;
+  }
+  if (strcmp(command, "RTL_LORA_PLAN CH RELOAD") == 0) {
+    if (denied(hooks, authenticated, "RTL_LORA_PLAN")) return true;
+    if (hooks.reload_mesh_channels == nullptr || !hooks.reload_mesh_channels()) {
+      emit(hooks, "RTL_LORA_PLAN_ERROR ch_reload_failed");
+      return true;
+    }
+    emit(hooks, "RTL_LORA_PLAN_OK ch_reloaded=1 count=%u",
+         static_cast<unsigned>(lora_channels::enabled_count()));
+    return true;
+  }
+  static constexpr char kChSetPrefix[] = "RTL_LORA_PLAN CH SET ";
+  if (strncmp(command, kChSetPrefix, sizeof(kChSetPrefix) - 1) == 0) {
+    if (denied(hooks, authenticated, "RTL_LORA_PLAN")) return true;
+    unsigned idx = 0;
+    char name[24]{};
+    char psk[72]{};
+    const int fields = sscanf(command + sizeof(kChSetPrefix) - 1, "%u %23s %71s", &idx, name, psk);
+    if (fields < 3 || idx >= lora_channels::kMaxChannels || hooks.set_mesh_channel == nullptr) {
+      emit(hooks, "RTL_LORA_PLAN_ERROR usage=RTL_LORA_PLAN CH SET <0..7> <name|-> <psk>");
+      return true;
+    }
+    const char* effective_name_arg = strcmp(name, "-") == 0 ? "" : name;
+    if (!hooks.set_mesh_channel(static_cast<uint8_t>(idx), effective_name_arg, psk)) {
+      emit(hooks, "RTL_LORA_PLAN_ERROR invalid_channel_or_psk");
+      return true;
+    }
+    emit(hooks, "RTL_LORA_PLAN_OK ch=%u name=\"%s\" psk=\"%s\"", idx, effective_name_arg, psk);
+    return true;
+  }
+  static constexpr char kChDelPrefix[] = "RTL_LORA_PLAN CH DEL ";
+  if (strncmp(command, kChDelPrefix, sizeof(kChDelPrefix) - 1) == 0) {
+    if (denied(hooks, authenticated, "RTL_LORA_PLAN")) return true;
+    unsigned idx = 0;
+    if (sscanf(command + sizeof(kChDelPrefix) - 1, "%u", &idx) != 1 ||
+        idx == 0 || idx >= lora_channels::kMaxChannels || hooks.delete_mesh_channel == nullptr ||
+        !hooks.delete_mesh_channel(static_cast<uint8_t>(idx))) {
+      emit(hooks, "RTL_LORA_PLAN_ERROR usage=RTL_LORA_PLAN CH DEL <1..7>");
+      return true;
+    }
+    emit(hooks, "RTL_LORA_PLAN_OK ch_deleted=%u", idx);
     return true;
   }
   static constexpr char kPrefix[] = "RTL_LORA_PLAN SET ";

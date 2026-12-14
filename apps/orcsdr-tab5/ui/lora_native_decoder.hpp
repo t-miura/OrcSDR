@@ -8,19 +8,29 @@ namespace orcsdr::lora_native {
 
 constexpr size_t kMaxPacketsPerCapture = 8;
 constexpr size_t kPacketTextBytes = 112;
+constexpr size_t kMaxChannelKeys = 8;
 
 enum class LdroMode : uint8_t { auto_mode = 0, on = 1, off = 2 };
+
+struct ChannelKey {
+  uint8_t index = 0;   // Meshtastic channel slot 0..7
+  uint8_t hash = 0;    // 8-bit xorHash(name) ^ xorHash(expanded_key)
+  uint8_t key[32]{};
+  uint8_t key_len = 0; // 0 = plaintext/NONE, 16 = AES-128, 32 = AES-256
+};
 
 struct Config {
   const uint8_t* authorized_psk = nullptr;
   size_t authorized_psk_bytes = 0;
+  const ChannelKey* channel_keys = nullptr;
+  size_t channel_key_count = 0;
   size_t candidate_samples = 0;
   bool trace = false;
   LdroMode ldro_mode = LdroMode::auto_mode;
   uint8_t preamble_length = 0;   // 0 = auto (accept 6..32+ symbols)
   uint8_t sync_word = 0;         // 0 = accept any; >0 = filter to matching LoRa sync word (e.g. 0x2B)
   int16_t dongle_ppm = 0;        // applied software tuner LO ppm (for exact ADC clock SFO compensation)
-  bool try_default_psk = true;   // also try Meshtastic default AQ== key after authorized_psk
+  bool try_default_psk = true;   // legacy fallback only when channel_keys == nullptr
 };
 
 struct Packet {
@@ -36,6 +46,7 @@ struct Packet {
   uint8_t hop_limit = 0;
   uint8_t hop_start = 0;
   uint8_t hops = UINT8_MAX;
+  uint8_t channel_index = UINT8_MAX;  // 0..7 matched Meshtastic channel slot; UINT8_MAX = unmatched
   uint8_t channel_hash = 0;
   uint8_t coding_rate = 0;      // 1..4 (4/5..4/8)
   uint8_t sync_word = 0;        // decoded sync word (e.g. 0x2B, 0x12, 0x34)

@@ -84,13 +84,25 @@ bool Store::observe(const lora_log::Record& r) {
 }
 size_t format_line(const lora_log::Record& r,char* out,size_t size) {
   char sn[17],ln[65],text[225];to_hex(r.short_name,sn);to_hex(r.long_name,ln);to_hex(r.text,text);
-  const int n=std::snprintf(out,size,
-    "{\"v\":1,\"up\":%lu,\"utc\":%lu,\"hz\":%lu,\"from\":%lu,\"to\":%lu,\"id\":%lu,\"port\":%u,\"lat\":%ld,\"lon\":%ld,\"snr\":%d,\"sig\":%d,\"enc\":%u,\"host\":%u,\"short_hex\":\"%s\",\"long_hex\":\"%s\",\"text_hex\":\"%s\"}\n",
-    static_cast<unsigned long>(r.received_ms),static_cast<unsigned long>(r.received_utc),
-    static_cast<unsigned long>(r.frequency_hz),static_cast<unsigned long>(r.sender),
-    static_cast<unsigned long>(r.destination),static_cast<unsigned long>(r.packet_id),unsigned(r.port),
-    static_cast<long>(r.latitude_e7),static_cast<long>(r.longitude_e7),int(r.snr_tenths),int(r.signal_tenths),
-    unsigned(r.encrypted),unsigned(r.from_host),sn,ln,text);
+  int n = 0;
+  if (r.channel_index != UINT8_MAX || r.channel_hash != 0) {
+    n = std::snprintf(out,size,
+      "{\"v\":1,\"up\":%lu,\"utc\":%lu,\"hz\":%lu,\"from\":%lu,\"to\":%lu,\"id\":%lu,\"port\":%u,\"lat\":%ld,\"lon\":%ld,\"snr\":%d,\"sig\":%d,\"enc\":%u,\"host\":%u,\"short_hex\":\"%s\",\"long_hex\":\"%s\",\"text_hex\":\"%s\",\"ch_idx\":%u,\"ch_hash\":%u}\n",
+      static_cast<unsigned long>(r.received_ms),static_cast<unsigned long>(r.received_utc),
+      static_cast<unsigned long>(r.frequency_hz),static_cast<unsigned long>(r.sender),
+      static_cast<unsigned long>(r.destination),static_cast<unsigned long>(r.packet_id),unsigned(r.port),
+      static_cast<long>(r.latitude_e7),static_cast<long>(r.longitude_e7),int(r.snr_tenths),int(r.signal_tenths),
+      unsigned(r.encrypted),unsigned(r.from_host),sn,ln,text,
+      unsigned(r.channel_index),unsigned(r.channel_hash));
+  } else {
+    n = std::snprintf(out,size,
+      "{\"v\":1,\"up\":%lu,\"utc\":%lu,\"hz\":%lu,\"from\":%lu,\"to\":%lu,\"id\":%lu,\"port\":%u,\"lat\":%ld,\"lon\":%ld,\"snr\":%d,\"sig\":%d,\"enc\":%u,\"host\":%u,\"short_hex\":\"%s\",\"long_hex\":\"%s\",\"text_hex\":\"%s\"}\n",
+      static_cast<unsigned long>(r.received_ms),static_cast<unsigned long>(r.received_utc),
+      static_cast<unsigned long>(r.frequency_hz),static_cast<unsigned long>(r.sender),
+      static_cast<unsigned long>(r.destination),static_cast<unsigned long>(r.packet_id),unsigned(r.port),
+      static_cast<long>(r.latitude_e7),static_cast<long>(r.longitude_e7),int(r.snr_tenths),int(r.signal_tenths),
+      unsigned(r.encrypted),unsigned(r.from_host),sn,ln,text);
+  }
   return n>0 && static_cast<size_t>(n)<size?static_cast<size_t>(n):0;
 }
 bool parse_line(const char* line,size_t size,lora_log::Record* out) {
@@ -108,7 +120,14 @@ bool parse_line(const char* line,size_t size,lora_log::Record* out) {
 #undef FIELD
   if(!take(p,",\"short_hex\":") || !read_hex(p,r.short_name) ||
      !take(p,",\"long_hex\":") || !read_hex(p,r.long_name) ||
-     !take(p,",\"text_hex\":") || !read_hex(p,r.text) || !take(p,"}"))return false;
+     !take(p,",\"text_hex\":") || !read_hex(p,r.text))return false;
+  if (take(p,",\"ch_idx\":")) {
+    if (!number(p,0,UINT8_MAX,n)) return false;
+    r.channel_index = static_cast<uint8_t>(n);
+    if (!take(p,",\"ch_hash\":") || !number(p,0,UINT8_MAX,n)) return false;
+    r.channel_hash = static_cast<uint8_t>(n);
+  }
+  if(!take(p,"}"))return false;
   if(*p=='\r')++p;
   if(*p=='\n')++p;
   if(*p)return false;
