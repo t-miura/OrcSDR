@@ -21,7 +21,7 @@ code=r'''
 #include <cstdio>
 #include <string>
 #include <vector>
-enum esp_rtl_sdr_profile_t { ESP_RTL_SDR_PROFILE_BLOG_V4,ESP_RTL_SDR_PROFILE_BLOG_V4L,ESP_RTL_SDR_PROFILE_BLOG_V3,ESP_RTL_SDR_PROFILE_NOOELEC_SMART_V5,ESP_RTL_SDR_PROFILE_E4000 };
+enum esp_rtl_sdr_profile_t { ESP_RTL_SDR_PROFILE_BLOG_V4,ESP_RTL_SDR_PROFILE_BLOG_V4L,ESP_RTL_SDR_PROFILE_BLOG_V3,ESP_RTL_SDR_PROFILE_NOOELEC_SMART_V5,ESP_RTL_SDR_PROFILE_E4000,ESP_RTL_SDR_PROFILE_FC0013 };
 struct esp_rtl_sdr_device_info_t { char manufacturer[32]; char product[64]; } identity{};
 std::atomic<bool> g_rtl_is_nooelec_xtr{false};
 void* g_rtl=&identity;
@@ -55,6 +55,7 @@ int main() {
  for(auto &p:primitives) if(p.text=="Nooelec XTR") { found=true;assert(p.size==1);assert(int(p.text.size())*6*p.size<=90); }
  assert(found && full_clears==0 && bounded_clears==1);
  std::strcpy(identity.manufacturer,"Other");g_rtl_is_nooelec_xtr.store(rtl_identity_is_nooelec_xtr(&identity));assert(std::strcmp(rtl_receiver_label(ESP_RTL_SDR_PROFILE_E4000),"E4000")==0);
+ assert(std::strcmp(rtl_receiver_label(ESP_RTL_SDR_PROFILE_FC0013),"FC0013")==0);
  std::strcpy(current.receiver,"RTL V4");primitives.clear();draw_header_status();found=false;
  for(auto &p:primitives) if(p.text=="RTL V4")found=true;
  assert(found && full_clears==0 && bounded_clears==2);

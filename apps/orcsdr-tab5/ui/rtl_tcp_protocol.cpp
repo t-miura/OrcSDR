@@ -155,10 +155,12 @@ bool valid_host(const char* host) {
 size_t nominal_gain_steps(uint32_t tuner_type_raw, uint32_t reported_count, int* out, size_t max) {
   static const int kR820t[] = {0, 9, 14, 27, 37, 77, 87, 125, 144, 157, 166, 197, 207, 229, 254, 280, 297, 328, 338, 364, 372, 386, 402, 421, 434, 439, 445, 480, 496};
   static const int kE4000[] = {-10, 15, 40, 65, 90, 115, 140, 165, 190, 215, 240, 290, 340, 420};
+  static const int kFc0013[] = {-99, -73, -65, -63, -60, -58, -54, 58, 61, 63, 65, 67, 68, 70, 71, 179, 181, 182, 184, 186, 188, 191, 197};
   const int* table = nullptr;
   size_t count = 0;
   if (tuner_type_raw == 5 || tuner_type_raw == 6) { table = kR820t; count = sizeof(kR820t) / sizeof(kR820t[0]); }
   else if (tuner_type_raw == 1) { table = kE4000; count = sizeof(kE4000) / sizeof(kE4000[0]); }
+  else if (tuner_type_raw == 3) { table = kFc0013; count = sizeof(kFc0013) / sizeof(kFc0013[0]); }
   if (table == nullptr || reported_count != count) return 0;
   if (max == 0 || out == nullptr) return count;
   const size_t n = count < max ? count : max;

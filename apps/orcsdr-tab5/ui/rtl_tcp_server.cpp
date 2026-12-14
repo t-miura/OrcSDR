@@ -142,6 +142,7 @@ class Backend final : public rtl_tcp::ServerBackend {
     const auto profile = esp_rtl_sdr_get_profile(g_hooks.handle());
     g.tuner_type_raw = profile == ESP_RTL_SDR_PROFILE_BLOG_V4 ? 6u
                        : profile == ESP_RTL_SDR_PROFILE_E4000 ? 1u
+                       : profile == ESP_RTL_SDR_PROFILE_FC0013 ? 3u
                                                               : 5u;
     size_t count = 0;
     g.gain_count = esp_rtl_sdr_get_tuner_gains(g_hooks.handle(), nullptr, 0, &count) == ESP_OK

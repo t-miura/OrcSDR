@@ -18,9 +18,9 @@ ESP32-P4. The onboard ESP32-C6 runs matching ESP-Hosted 3.0.6 firmware and uses
 4-bit SDIO at the qualified 10 MHz clock. PlatformIO configurations are
 historical and unsupported.
 
-The portable receiver boundary is the external `esp-rtl-sdr` component,
-release `v0.99` (component 0.99.0), pinned immutably at
-`f24844cf579fab1b74137edc80901f1c502cc478` by
+The portable receiver boundary is the external `esp-rtl-sdr` component
+(component 0.99.0, `v0.99` + clean-room FC0013 profile), pinned immutably at
+`f438be0f9b0aeae0aa84a3dcec4ea7d8b061a6b9` by
 `apps/orcsdr-tab5/main/idf_component.yml` and
 `apps/orcsdr-tab5/dependencies.lock`. OrcSDR uses callback delivery and owns
 DSP, UI, storage, and product behavior above that driver. The old local USB

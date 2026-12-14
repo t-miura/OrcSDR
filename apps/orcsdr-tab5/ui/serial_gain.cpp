@@ -41,8 +41,8 @@ bool handle_command(const char* command, bool authenticated, const Hooks& hooks)
       if (action[6] == ' ') {
         char* end = nullptr;
         const long value = strtol(action + 7, &end, 10);
-        if (end == action + 7 || *end != '\0' || value < 0 || value > 496) {
-          hooks.write_line("RTL_GAIN_INVALID use MANUAL [0..496]");
+        if (end == action + 7 || *end != '\0' || value < -99 || value > 496) {
+          hooks.write_line("RTL_GAIN_INVALID use MANUAL [-99..496]");
           return true;
         }
         gain = static_cast<int>(value);
@@ -53,7 +53,7 @@ bool handle_command(const char* command, bool authenticated, const Hooks& hooks)
     } else if (strcmp(action, "RTLAGC ON") == 0 || strcmp(action, "RTLAGC OFF") == 0) {
       hooks.set_rtl_agc(strcmp(action + 7, "ON") == 0);
     } else {
-      hooks.write_line("RTL_GAIN_INVALID use STATUS|AUTO|SMART|MANUAL [0..496]|RTLAGC ON|OFF");
+      hooks.write_line("RTL_GAIN_INVALID use STATUS|AUTO|SMART|MANUAL [-99..496]|RTLAGC ON|OFF");
       return true;
     }
     hooks.refresh_ui();

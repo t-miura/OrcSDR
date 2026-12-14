@@ -10,9 +10,10 @@ dependencies:
   espressif/mdns:
     version: "1.13.1"
   esp_rtl_sdr:
-    # Release v0.99 (component 0.99.0). Experimental P1 executor stays off.
-    git: https://github.com/hardcoreerik/esp-rtl-sdr.git
-    version: f24844cf579fab1b74137edc80901f1c502cc478
+    # Clean-room FC0013 support on top of v0.99 (component 0.99.0);
+    # switch git URL back to hardcoreerik/esp-rtl-sdr once merged upstream.
+    git: https://github.com/t-miura/esp-rtl-sdr.git
+    version: f438be0f9b0aeae0aa84a3dcec4ea7d8b061a6b9
   orcmaps:
     git: https://github.com/hardcoreerik/OrcMaps.git
     # Development candidate: offscreen feature rejection; native timing pending.

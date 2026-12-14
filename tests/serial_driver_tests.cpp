@@ -124,6 +124,7 @@ int main() {
   run_ok("RTL_DRIVER GAIN -10", "GAIN -10", {"gain -10"});
   run_ok("RTL_DRIVER GAIN 496", "GAIN 496", {"gain 496"});
   run_ok("RTL_DRIVER GAIN 0", "GAIN 0", {"gain 0"});
+  run_ok("RTL_DRIVER GAIN -99", "GAIN -99", {"gain -99"});
   run_ok("RTL_DRIVER RTLAGC ON", "RTLAGC ON", {"agc on"});
   run_ok("RTL_DRIVER RTLAGC OFF", "RTLAGC OFF", {"agc off"});
   run_ok("RTL_DRIVER BIAS ON", "BIAS ON", {"bias on"});
@@ -146,11 +147,11 @@ int main() {
   g_accept = true;
 
   // Range and parse errors reach no driver hook (only the installed check ran).
-  run_invalid("RTL_DRIVER GAIN -11", "RTL_DRIVER_INVALID use GAIN <-10..496>; driver selects nearest supported step");
-  run_invalid("RTL_DRIVER GAIN 497", "RTL_DRIVER_INVALID use GAIN <-10..496>; driver selects nearest supported step");
-  run_invalid("RTL_DRIVER GAIN x", "RTL_DRIVER_INVALID use GAIN <-10..496>; driver selects nearest supported step");
-  run_invalid("RTL_DRIVER GAIN ", "RTL_DRIVER_INVALID use GAIN <-10..496>; driver selects nearest supported step");
-  run_invalid("RTL_DRIVER GAIN 5x", "RTL_DRIVER_INVALID use GAIN <-10..496>; driver selects nearest supported step");
+  run_invalid("RTL_DRIVER GAIN -100", "RTL_DRIVER_INVALID use GAIN <-99..496>; driver selects nearest supported step");
+  run_invalid("RTL_DRIVER GAIN 497", "RTL_DRIVER_INVALID use GAIN <-99..496>; driver selects nearest supported step");
+  run_invalid("RTL_DRIVER GAIN x", "RTL_DRIVER_INVALID use GAIN <-99..496>; driver selects nearest supported step");
+  run_invalid("RTL_DRIVER GAIN ", "RTL_DRIVER_INVALID use GAIN <-99..496>; driver selects nearest supported step");
+  run_invalid("RTL_DRIVER GAIN 5x", "RTL_DRIVER_INVALID use GAIN <-99..496>; driver selects nearest supported step");
   for (const char* bad : {"RTL_DRIVER HFDIRECT 23999999", "RTL_DRIVER HFDIRECT 28800000", "RTL_DRIVER HFDIRECT x",
                           "RTL_DRIVER HFDIRECT ", "RTL_DRIVER HFDIRECT auto", "RTL_DRIVER HFDIRECT 25000000x"}) {
     run_invalid(bad, "RTL_DRIVER_INVALID use HFDIRECT AUTO|OFF|<24000000..28799999>");
@@ -169,7 +170,7 @@ int main() {
                           "RTL_DRIVER RTLAGC", "RTL_DRIVER RTLAGC MAYBE", "RTL_DRIVER BIAS", "RTL_DRIVER BIAS ON ", "RTL_DRIVER HFDIRECT",
                           "RTL_DRIVER BW", "RTL_DRIVER TUNE", "RTL_DRIVER SELF_CHECK "}) {
     run_invalid(bad,
-                "RTL_DRIVER_INVALID use STATUS|SELF_CHECK|TUNE <HZ>|OFFSET ON|OFF|HFDIRECT AUTO|OFF|<24000000..28799999>|GAINMODE AUTO|MANUAL|GAIN <-10..496>|RTLAGC ON|OFF|BIAS ON|OFF|BW <hz|0>");
+                "RTL_DRIVER_INVALID use STATUS|SELF_CHECK|TUNE <HZ>|OFFSET ON|OFF|HFDIRECT AUTO|OFF|<24000000..28799999>|GAINMODE AUTO|MANUAL|GAIN <-99..496>|RTLAGC ON|OFF|BIAS ON|OFF|BW <hz|0>");
   }
 
   // Lines that are not ours fall through to the dispatcher (RTL_DRIVER STATUS has its own route earlier).

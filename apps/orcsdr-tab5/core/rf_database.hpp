@@ -50,10 +50,12 @@ struct TunerRange {
   uint32_t min_hz = 24000000;
   uint32_t max_hz = 1766000000;
   bool has_e4000_gap = false;  // E4000 has a ~1100-1250 MHz L-band gap
+  bool has_fc0013_gap = false;  // FC0013 has an unprogrammable 948.6-950 MHz PLL gap
 
   bool allows(uint32_t freq_hz) const {
     if (freq_hz < min_hz || freq_hz > max_hz) return false;
     if (has_e4000_gap && freq_hz >= 1100000000u && freq_hz <= 1250000000u) return false;
+    if (has_fc0013_gap && freq_hz >= 948600000u && freq_hz < 950000000u) return false;
     return true;
   }
 };

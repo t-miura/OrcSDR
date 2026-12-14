@@ -60,6 +60,7 @@ calibrated OTA RF or general receiver compatibility from UI/detection alone.
 | Nooelec NESDR SMArt V5 | **Fully supported**; hardware-tested, including [40 m FT8](../../docs/user-guide/dashboards/ft8.md). |
 | Earlier Blog V3 revisions | Experimental until individually accepted; V3c tests do not qualify all older variants. |
 | Nooelec SMArTee XTR / E4000 | **Driver implemented / OrcSDR integration in progress**; model-specific tuning range and dashboard eligibility need completion and acceptance. |
+| Fitipower FC0013 (e.g. DS-DT308SV) | **Driver implemented / Tab5 hardware-tested (2026-12-14)**; clean-room PC-captured, live Tab5 probe/streaming/gain/hot-retune and OTA signal confirmed; calibrated bench RF and long soak pending. |
 | Other receivers | Not verified; no blanket RTL2832 compatibility claim. |
 
 ## Build (native ESP-IDF)

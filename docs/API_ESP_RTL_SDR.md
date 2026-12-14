@@ -2,8 +2,8 @@
 
 The public driver API is maintained in
 [`hardcoreerik/esp-rtl-sdr`](https://github.com/hardcoreerik/esp-rtl-sdr).
-Current OrcSDR uses driver release **`v0.99`** (component 0.99.0) at immutable
-commit `f24844cf579fab1b74137edc80901f1c502cc478`. The same SHA is recorded in
+Current OrcSDR uses driver component 0.99.0 (`v0.99` + clean-room FC0013 profile) at immutable
+commit `f438be0f9b0aeae0aa84a3dcec4ea7d8b061a6b9`. The same SHA is recorded in
 `apps/orcsdr-tab5/main/idf_component.yml` and
 `apps/orcsdr-tab5/dependencies.lock`.
 
@@ -19,6 +19,7 @@ commit `f24844cf579fab1b74137edc80901f1c502cc478`. The same SHA is recorded in
 | Nooelec NESDR SMArt V5 | **Fully supported**; tested streaming/controls and accepted [40 m FT8 evidence](user-guide/dashboards/ft8.md). |
 | Earlier Blog V3 variants | Experimental until individually verified; V3c acceptance does not automatically qualify them. |
 | Nooelec SMArTee XTR / E4000 | **Supported within tuner range.** Dashboards show a warning for out-of-range frequencies. Home shows the reason in the waterfall and resumes reception after a supported retune. |
+| Fitipower FC0013 (e.g. DS-DT308SV) | **Implemented / Tab5 hardware-tested (2026-12-14).** Supported within 22–1766 MHz excluding the 948.6–950 MHz PLL gap; live Tab5 probe, streaming, 23-step gain/AUTO, hot-retunes, and OTA signal verified; calibrated bench RF and long soak pending. |
 | Other receivers | Unsupported / not verified without a named accepted profile. |
 
 OrcSDR deliberately selects callback delivery, three 32-KiB USB transfers, and

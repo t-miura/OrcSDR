@@ -94,6 +94,8 @@ int main() {
   expect_calls({"manual 0", "refresh"});
   CHECK(handle_command("RTL_GAIN MANUAL 496", true, hooks));
   expect_calls({"manual 496", "refresh"});
+  CHECK(handle_command("RTL_GAIN MANUAL -99", true, hooks));
+  expect_calls({"manual -99", "refresh"});
   CHECK(handle_command("RTL_GAIN MANUAL 279", true, hooks));
   expect_calls({"manual 279", "refresh"});
   CHECK(handle_command("RTL_GAIN MANUAL +12", true, hooks));
@@ -110,11 +112,11 @@ int main() {
   expect_calls({"current_gain", "manual 0", "refresh"});
 
   // MANUAL range and parse errors change nothing and do not refresh the UI.
-  for (const char* bad : {"RTL_GAIN MANUAL -1", "RTL_GAIN MANUAL 497", "RTL_GAIN MANUAL x", "RTL_GAIN MANUAL 12x",
+  for (const char* bad : {"RTL_GAIN MANUAL -100", "RTL_GAIN MANUAL 497", "RTL_GAIN MANUAL x", "RTL_GAIN MANUAL 12x",
                           "RTL_GAIN MANUAL ", "RTL_GAIN MANUAL 1 2", "RTL_GAIN MANUAL 99999999999999999999"}) {
     CHECK(handle_command(bad, true, hooks));
     CHECK(g_calls.empty());
-    expect_out({"L:RTL_GAIN_INVALID use MANUAL [0..496]"});
+    expect_out({"L:RTL_GAIN_INVALID use MANUAL [-99..496]"});
   }
 
   // RTLAGC.
@@ -129,7 +131,7 @@ int main() {
                           "RTL_GAIN STATUSX", "RTL_GAIN GAIN 5"}) {
     CHECK(handle_command(bad, true, hooks));
     CHECK(g_calls.empty());
-    expect_out({"L:RTL_GAIN_INVALID use STATUS|AUTO|SMART|MANUAL [0..496]|RTLAGC ON|OFF"});
+    expect_out({"L:RTL_GAIN_INVALID use STATUS|AUTO|SMART|MANUAL [-99..496]|RTLAGC ON|OFF"});
   }
 
   // AM and FM status: one write each, one decimal for the target, three for the clipping.

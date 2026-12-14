@@ -4438,6 +4438,21 @@ static_assert(rtl_e4000_frequency_supported(64000000u));
 static_assert(rtl_e4000_frequency_supported(1700000000u));
 static_assert(!rtl_e4000_frequency_supported(1700000001u));
 
+// Match the tuning limits of the esp-rtl-sdr FC0013 implementation (22-1766 MHz,
+// excluding the unprogrammable 948.6-950 MHz PLL gap).
+constexpr bool rtl_fc0013_frequency_supported(uint32_t hz) {
+  return hz >= 22000000u && hz <= 1766000000u &&
+         !(hz >= 948600000u && hz < 950000000u);
+}
+static_assert(!rtl_fc0013_frequency_supported(21999999u));
+static_assert(rtl_fc0013_frequency_supported(22000000u));
+static_assert(rtl_fc0013_frequency_supported(948599999u));
+static_assert(!rtl_fc0013_frequency_supported(948600000u));
+static_assert(!rtl_fc0013_frequency_supported(949999999u));
+static_assert(rtl_fc0013_frequency_supported(950000000u));
+static_assert(rtl_fc0013_frequency_supported(1766000000u));
+static_assert(!rtl_fc0013_frequency_supported(1766000001u));
+
 // The receiver in use is a local E4000. The profile describes the dongle on the Tab5's own USB port, so with a
 // remote rtl_tcp source selected it says nothing about the server's tuner: no E4000 limits or warnings then.
 bool rtl_is_e4000() {
@@ -4445,11 +4460,17 @@ bool rtl_is_e4000() {
          g_rtl_profile.load(std::memory_order_acquire) == ESP_RTL_SDR_PROFILE_E4000;
 }
 
+bool rtl_is_fc0013() {
+  return !rtl_remote_tuning_selected() &&
+         g_rtl_profile.load(std::memory_order_acquire) == ESP_RTL_SDR_PROFILE_FC0013;
+}
+
 bool rtl_frequency_supported(uint32_t frequency_hz) {
   // The capability bits describe a dongle on the Tab5's own USB port. With a remote rtl_tcp source there
   // may be none, and the server's dongle sets the range: do not refuse here (the server's tuner decides).
   if (rtl_remote_tuning_selected()) return true;
   if (rtl_is_e4000()) return rtl_e4000_frequency_supported(frequency_hz);
+  if (rtl_is_fc0013()) return rtl_fc0013_frequency_supported(frequency_hz);
   return rtl_frequency_supported_for_caps(frequency_hz, rtl_device_capabilities());
 }
 
@@ -4473,6 +4494,7 @@ const char* rtl_receiver_label(esp_rtl_sdr_profile_t profile) {
     case ESP_RTL_SDR_PROFILE_NOOELEC_SMART_V5: return "Nooelec V5";
     case ESP_RTL_SDR_PROFILE_E4000:
       return g_rtl_is_nooelec_xtr.load(std::memory_order_acquire) ? "Nooelec XTR" : "E4000";
+    case ESP_RTL_SDR_PROFILE_FC0013: return "FC0013";
     default: return "RTL-SDR";
   }
 }
@@ -4486,13 +4508,16 @@ void set_rtl_profile_status(const char* state) {
 
 void report_unsupported_frequency(uint32_t frequency_hz) {
   const bool e4000 = rtl_is_e4000();
+  const bool fc0013 = rtl_is_fc0013();
   if (rtl_capture_state.load(std::memory_order_acquire) != RtlCaptureState::running) {
-    set_rtl_profile_status(e4000 ? "outside 64-1700 MHz" : "below 24 MHz unavailable");
+    set_rtl_profile_status(e4000 ? "outside 64-1700 MHz"
+                           : fc0013 ? "outside FC0013 range"
+                                    : "below 24 MHz unavailable");
   }
   Serial.printf("RTL_TUNE_UNAVAILABLE profile=%u frequency_hz=%u reason=%s\n",
                 static_cast<unsigned>(g_rtl_profile.load(std::memory_order_acquire)),
                 static_cast<unsigned>(frequency_hz),
-                e4000 ? "receiver_range" : "no_hf_upconverter");
+                (e4000 || fc0013) ? "receiver_range" : "no_hf_upconverter");
 }
 
 // Explicit rejected retunes keep the last valid stream. Keep their warning
@@ -13819,10 +13844,13 @@ orcsdr::home::Snapshot home_dashboard_snapshot(bool demo) {
   const auto device = orcsdr::device_status::collect(
       wifi_connected, wifi_ssid, rtl_device_ready(), rtl_sdr_status);
   snapshot.frequency_hz = demo ? 145700000 : rtl_ui_frequency_hz;
-  snapshot.tuner_out_of_range = !demo && rtl_device_ready() && rtl_is_e4000() &&
-                                !rtl_e4000_frequency_supported(snapshot.frequency_hz);
+  snapshot.tuner_out_of_range = !demo && rtl_device_ready() &&
+                                ((rtl_is_e4000() && !rtl_e4000_frequency_supported(snapshot.frequency_hz)) ||
+                                 (rtl_is_fc0013() && !rtl_fc0013_frequency_supported(snapshot.frequency_hz)));
   // The keypad accepts whatever the attached dongle can tune: HF too when it has direct sampling or an upconverter.
-  snapshot.tune_min_hz = demo || !rtl_frequency_supported(kRtlBrowseMinHz) ? kRtlNoHfMinHz : kRtlBrowseMinHz;
+  snapshot.tune_min_hz = demo || !rtl_frequency_supported(kRtlBrowseMinHz)
+                             ? (rtl_is_fc0013() ? 22000000u : kRtlNoHfMinHz)
+                             : kRtlBrowseMinHz;
   snapshot.requested_frequency_hz = demo
                                         ? snapshot.frequency_hz
                                         : rtl_requested_frequency_hz.load(
@@ -14104,9 +14132,11 @@ void format_rf_db_match(uint32_t freq_hz, uint32_t tol_hz, char* out, size_t cap
 
 orcsdr::rf_db::TunerRange rf_db_tuner_range() {
   orcsdr::rf_db::TunerRange range{};
-  range.min_hz = rtl_has_device_capability(ESP_RTL_SDR_CAP_DIRECT_SAMPLING) ? 500000u : 24000000u;
+  range.min_hz = rtl_has_device_capability(ESP_RTL_SDR_CAP_DIRECT_SAMPLING) ? 500000u
+                 : rtl_is_fc0013() ? 22000000u : 24000000u;
   range.max_hz = 1766000000u;
   range.has_e4000_gap = rtl_is_e4000();
+  range.has_fc0013_gap = rtl_is_fc0013();
   return range;
 }
 
@@ -21416,13 +21446,17 @@ static orcsdr::serial_driver::SelfCheck serial_driver_self_check() {
   else if (profile == ESP_RTL_SDR_PROFILE_E4000)
     required |= ESP_RTL_SDR_CAP_GAIN | ESP_RTL_SDR_CAP_GAIN_AUTO |
                 ESP_RTL_SDR_CAP_OFFSET_TUNING;
+  else if (profile == ESP_RTL_SDR_PROFILE_FC0013)
+    required |= ESP_RTL_SDR_CAP_GAIN | ESP_RTL_SDR_CAP_GAIN_AUTO |
+                ESP_RTL_SDR_CAP_RTL_AGC | ESP_RTL_SDR_CAP_OFFSET_TUNING;
   const uint32_t caps = rtl_device_capabilities();
   const bool pass = g_rtl != nullptr &&
                     (profile == ESP_RTL_SDR_PROFILE_BLOG_V4 ||
                      profile == ESP_RTL_SDR_PROFILE_BLOG_V4L ||
                      profile == ESP_RTL_SDR_PROFILE_BLOG_V3 ||
                      profile == ESP_RTL_SDR_PROFILE_NOOELEC_SMART_V5 ||
-                     profile == ESP_RTL_SDR_PROFILE_E4000) &&
+                     profile == ESP_RTL_SDR_PROFILE_E4000 ||
+                     profile == ESP_RTL_SDR_PROFILE_FC0013) &&
                     (caps & required) == required;
   return {pass, esp_rtl_sdr_get_version_string(), static_cast<unsigned>(profile), static_cast<unsigned>(caps),
           static_cast<unsigned>(required)};

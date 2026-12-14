@@ -52,8 +52,8 @@ bool handle_command(const char* command, bool authenticated, const Hooks& hooks)
     else if (strncmp(action, "GAIN ", 5) == 0) {
       char* end = nullptr;
       const long gain = strtol(action + 5, &end, 10);
-      if (end == action + 5 || *end != '\0' || gain < -10 || gain > 496) {
-        hooks.write_line("RTL_DRIVER_INVALID use GAIN <-10..496>; driver selects nearest supported step");
+      if (end == action + 5 || *end != '\0' || gain < -99 || gain > 496) {
+        hooks.write_line("RTL_DRIVER_INVALID use GAIN <-99..496>; driver selects nearest supported step");
         return true;
       }
       result = hooks.gain(static_cast<int>(gain));
@@ -99,7 +99,7 @@ bool handle_command(const char* command, bool authenticated, const Hooks& hooks)
       result = hooks.retune(static_cast<uint32_t>(frequency_hz));
     }
     else {
-      hooks.write_line("RTL_DRIVER_INVALID use STATUS|SELF_CHECK|TUNE <HZ>|OFFSET ON|OFF|HFDIRECT AUTO|OFF|<24000000..28799999>|GAINMODE AUTO|MANUAL|GAIN <-10..496>|RTLAGC ON|OFF|BIAS ON|OFF|BW <hz|0>");
+      hooks.write_line("RTL_DRIVER_INVALID use STATUS|SELF_CHECK|TUNE <HZ>|OFFSET ON|OFF|HFDIRECT AUTO|OFF|<24000000..28799999>|GAINMODE AUTO|MANUAL|GAIN <-99..496>|RTLAGC ON|OFF|BIAS ON|OFF|BW <hz|0>");
       return true;
     }
     say(hooks, "RTL_DRIVER_RESULT action=\"%s\" accepted=%d result=%s\n", action, result.accepted ? 1 : 0, result.name);
